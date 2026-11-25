@@ -362,6 +362,38 @@ which replays the journal and the WAL"
 	LOG_MARK="$(rcow_log_size)"
 	if ! ATTACH_OUT="$(rcow_rpc rcow_attach_lvstore \
 			"${ATTACH_PARAMS},\"force\":${FORCE_JSON}}" 2>&1)"; then
+		# Checked before the marker, because the two refusals look the same
+		# from here and the responses are opposite: a superseded disk is not
+		# something force can or should get past. Retrying with force would
+		# fail again and bury the explanation.
+		if SUPERSEDED="$(rcow_attach_was_superseded "${LOG_MARK}")"; then
+			rcow_err "rcow_attach_lvstore was refused: this node's disk \
+${SUPERSEDED}"
+			rcow_err "do not pass --force: it answers 'is the other holder \
+gone', not 'is this the current copy', and this check does not accept it"
+			case "$(rcow_generation_direction "${SUPERSEDED}")" in
+			behind)
+				rcow_err "the lvstore was taken over elsewhere -- by \
+rebuild_from_s3 on a replacement node -- while this node was down, so this disk \
+is no longer the current copy of it. Anything on it that never reached S3 \
+predates that takeover"
+				bail "to rejoin as a replica of the current copy, rebuild \
+this node from S3 (rcow_attach_lvstore with rebuild_from_s3=true and \
+capacity_gib), which formats this device. To take *this* disk back instead -- \
+e.g. after a rebuild that failed part way -- stop the newer generation and \
+attach with adopt_incarnation=true; that is refused once the newer generation \
+has changed S3"
+				;;
+			*)
+				rcow_err "this disk is *ahead* of the bucket: the bucket \
+has been restored from an older copy, or this node is pointed at the wrong \
+bucket or endpoint. The disk is very likely the newer copy"
+				bail "check the endpoint and bucket in ${RCOW_S3_CFG} \
+first. Do NOT rebuild this node from S3 -- that formats this disk and keeps the \
+older copy. adopt_incarnation does not apply either"
+				;;
+			esac
+		fi
 		# -EBUSY here is almost always the owner marker left behind by a
 		# process that died, which is the one case the marker cannot settle by
 		# itself. See rcow_owner_is_stale() for what "confirmed" means.

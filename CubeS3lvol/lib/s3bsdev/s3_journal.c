@@ -101,6 +101,11 @@ struct s3_journal {
 	/* Replaying or formatting: appends are rejected and kick() must not
 	 * touch block_buf. */
 	bool                     busy;
+
+	/* Told about every record once its fate is known -- see
+	 * s3_journal_set_durable_listener(). */
+	s3_journal_durable_cb    durable_fn;
+	void                    *durable_arg;
 };
 
 static uint64_t
@@ -137,6 +142,43 @@ record_is_valid(const struct s3_journal_record *rec)
 		return false;
 	}
 	return record_calc_crc(rec) == rec->crc;
+}
+
+bool
+s3_journal_record_is_valid(const struct s3_journal_record *rec)
+{
+	return rec != NULL && record_is_valid(rec);
+}
+
+/* Tell the listener how a batch ended, *before* any of its callbacks run.
+ *
+ * Before, because the callbacks are what commit the mappings, and a commit is
+ * what lets the caller retire the object it superseded. The listener has to
+ * have seen the record by then, or whatever it uses to decide "this record is
+ * safe elsewhere too" would be asked about a record it has never heard of.
+ *
+ * The batch is in LSN order (queue order), and batches resolve in LSN order
+ * (one write in flight, waiting is only failed when nothing is), so the
+ * resolved LSN handed over only ever grows. */
+static void
+journal_notify_batch(struct s3_journal *j, struct journal_append_req *first,
+		     int status)
+{
+	struct journal_append_req *req;
+	uint64_t max_lsn = 0;
+
+	if (!j->durable_fn || !first) {
+		return;
+	}
+	for (req = first; req; req = TAILQ_NEXT(req, link)) {
+		if (status == 0) {
+			j->durable_fn(j->durable_arg, &req->rec, req->rec.lsn);
+		}
+		max_lsn = req->rec.lsn;
+	}
+	if (status != 0) {
+		j->durable_fn(j->durable_arg, NULL, max_lsn);
+	}
 }
 
 /* ==========================================================================
@@ -176,6 +218,7 @@ journal_fail_waiting(struct s3_journal *j, int status)
 	struct journal_append_req *batch = TAILQ_FIRST(&j->waiting);
 
 	TAILQ_INIT(&j->waiting);
+	journal_notify_batch(j, batch, status);
 	journal_complete_batch(batch, status);
 }
 
@@ -219,6 +262,7 @@ journal_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 		j->blocks_written++;
 	}
 
+	journal_notify_batch(j, batch, status);
 	journal_complete_batch(batch, status);
 
 	/* A callback may have appended more, which then batches into the next
@@ -321,6 +365,7 @@ journal_kick(struct s3_journal *j)
 		TAILQ_INIT(&j->writing);
 
 		SPDK_ERRLOG("Failed to submit journal block write: %d\n", rc);
+		journal_notify_batch(j, batch, rc);
 		journal_complete_batch(batch, rc);
 
 		/* Submission failures are almost always -ENOMEM (bdev_io pool
@@ -567,17 +612,25 @@ s3_journal_create(struct s3_local_dev *local_dev, s3_journal_create_cb cb_fn,
 	ctx->cb_fn   = cb_fn;
 	ctx->cb_arg  = cb_arg;
 
-	/* Clear the first block so replay knows the journal is empty.
-	 * The whole region is deliberately not cleared: it can be hundreds of
-	 * MiB, which would make formatting needlessly slow -- replay stops at
-	 * the first invalid record and never reads the garbage beyond it. */
-	memset(j->block_buf, 0, S3_JOURNAL_BLOCK_SIZE);
-
-	/* No appends until the zeroing is durable. */
+	/* Zero the whole region, not just the first block.
+	 *
+	 * Replay walks forward until it meets an entirely empty block, and
+	 * records carry nothing that ties them to one format of the device --
+	 * a record left by an earlier lvstore on the same device has a valid
+	 * CRC and reads as live. Clearing only block 0 is enough until the
+	 * new journal fills its first block; from then on replay reads straight
+	 * on into the old blocks, applies their records (an LSN above the
+	 * checkpoint is all it asks), and lets their LSNs pick the tail. A
+	 * rebuild onto the device that held the lvstore before is the case that
+	 * hits it: the old LSNs overlap the new ones exactly.
+	 *
+	 * write_zeroes is offloaded where the device supports it and emulated
+	 * by the bdev layer where it does not; the region is tens to hundreds
+	 * of MiB, written once per format. */
 	j->busy = true;
 
-	rc = spdk_bdev_write(j->desc, j->ch, j->block_buf, j->region_offset,
-			     S3_JOURNAL_BLOCK_SIZE, journal_create_cleared, ctx);
+	rc = spdk_bdev_write_zeroes(j->desc, j->ch, j->region_offset,
+				    j->region_size, journal_create_cleared, ctx);
 	if (rc != 0) {
 		SPDK_ERRLOG("Failed to submit journal initialization: %d\n", rc);
 		free(ctx);
@@ -687,7 +740,10 @@ s3_journal_destroy(struct s3_journal *journal)
  * live records:
  *
  *   - never wrapped: blocks fill in ascending order, so an empty block is
- *     followed only by empty ones;
+ *     followed only by empty ones -- *provided the region started out empty*,
+ *     which is why s3_journal_create() zeroes all of it rather than just the
+ *     first block. Leftover blocks from an earlier format would otherwise be
+ *     read as live (their CRCs are valid);
  *   - wrapped: every block in the ring has been written at least once, and a
  *     block being reused is rewritten whole from a zeroed buffer
  *     (journal_kick()), so it holds at least the one record that caused the
@@ -1037,6 +1093,54 @@ uint64_t
 s3_journal_get_capacity_bytes(struct s3_journal *journal)
 {
 	return journal ? journal->region_size : 0;
+}
+
+uint64_t
+s3_journal_get_last_lsn(struct s3_journal *journal)
+{
+	/* next_lsn is one past the highest LSN ever assigned, and it is assigned
+	 * at append time -- so this includes records whose write is still in
+	 * flight. That is what the caller wants: "the highest LSN that exists",
+	 * not "the highest that is durable". */
+	return journal && journal->next_lsn > 0 ? journal->next_lsn - 1 : 0;
+}
+
+int
+s3_journal_seed_lsn(struct s3_journal *journal, uint64_t lsn)
+{
+	if (!journal) {
+		return -EINVAL;
+	}
+	/* Records already written carry LSNs below next_lsn; moving the cursor
+	 * back would hand the same number out twice. Only ever forward. */
+	if (lsn < journal->next_lsn) {
+		return 0;
+	}
+	/* A record must not be assigned an LSN the ring already holds under a
+	 * different identity, which is what an append between the scan and this
+	 * call would mean. */
+	if (journal->write_in_flight || !TAILQ_EMPTY(&journal->writing) ||
+	    !TAILQ_EMPTY(&journal->waiting)) {
+		SPDK_ERRLOG("s3_journal_seed_lsn() with appends in flight\n");
+		return -EBUSY;
+	}
+
+	SPDK_NOTICELOG("Journal LSN seeded forward from %" PRIu64 " to %" PRIu64
+		       "; S3 already holds records up to the latter\n",
+		       journal->next_lsn, lsn + 1);
+	journal->next_lsn = lsn + 1;
+	return 0;
+}
+
+void
+s3_journal_set_durable_listener(struct s3_journal *journal,
+				s3_journal_durable_cb fn, void *arg)
+{
+	if (!journal) {
+		return;
+	}
+	journal->durable_fn  = fn;
+	journal->durable_arg = arg;
 }
 
 SPDK_LOG_REGISTER_COMPONENT(s3_journal)

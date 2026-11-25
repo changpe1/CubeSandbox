@@ -75,6 +75,7 @@
 #include "s3lvol/s3_chunk_map.h"
 #include "s3lvol/s3_client.h"
 #include "s3lvol/s3_flusher.h"
+#include "s3lvol/s3_jship.h"
 #include "s3lvol/s3_overlay.h"
 #include "s3lvol/s3_types.h"
 #include "s3lvol/s3_wal.h"
@@ -255,6 +256,12 @@ struct s3_ctx {
 	 * s3_bs_dev_teardown(). */
 	struct spdk_poller *cache_quiesce_poller;
 
+	/* Ships the chunk map journal to S3. NULL unless someone called
+	 * s3_bs_dev_attach_jship(); when it is set, every object a mapping
+	 * supersedes is retired through it instead of being deleted right away,
+	 * so S3 never references an object that is already gone. */
+	struct s3_jship *jship;
+
 	/* Checkpoint state. Registered together with the journal.
 	 *
 	 * ckpt_in_flight enforces one at a time. That is not throttling: two
@@ -263,6 +270,9 @@ struct s3_ctx {
 	 * leaving the journal truncated past what the surviving snapshot covers. */
 	struct spdk_poller *ckpt_poller;
 	bool ckpt_in_flight;
+	/* Set by the attach chain while it is still reconstructing the map. See
+	 * s3_bs_dev_hold_checkpoints(). */
+	bool ckpt_held;
 
 	/* Set the moment destroy() is entered, and never cleared: teardown is one
 	 * way. Two things consult it -- ckpt_start() refuses to begin anything new,
@@ -489,6 +499,54 @@ s3_data_key(const struct s3_ctx *ctx, const struct spdk_uuid *uuid,
 	/* Format lives in s3_chunk_map.c, because export and GC name the same
 	 * objects and a second copy of it here would be free to drift. */
 	s3_chunk_data_key(ctx->prefix, uuid, out, out_len);
+}
+
+/* Retire the object a mapping no longer points at.
+ *
+ * The mapping that replaced it is durable in the *local* journal by the time
+ * any caller gets here. That is not enough to delete it: S3 still names it, and
+ * will keep naming it until the journal record is shipped or a checkpoint
+ * covers it. Deleting now is what left a killed node with a checkpoint
+ * referencing 50 objects that no longer existed -- see s3_jship.h.
+ *
+ * So hand it to s3_jship, which deletes it once S3 has the replacement. Without
+ * a jship (direct-to-S3 mode, no journal) there is nothing to wait for and
+ * nothing that could reference it later, so the delete goes out immediately.
+ *
+ * Best effort in both cases: a failure here leaves an orphan for GC, never a
+ * dangling reference, so no caller waits for it.
+ */
+static void
+s3_retire_object(struct s3_ctx *ctx, const struct spdk_uuid *uuid,
+		 const char *what)
+{
+	char key[S3_KEY_MAX];
+	int rc;
+
+	if (!uuid || spdk_uuid_is_null(uuid)) {
+		return;
+	}
+
+	if (ctx->jship) {
+		rc = s3_jship_retire(ctx->jship, uuid);
+		if (rc == 0) {
+			return;
+		}
+		/* Out of memory. Deleting right away risks a recovery that finds
+		 * the object missing; keeping it leaks one object. Keep it. */
+		SPDK_WARNLOG("Could not queue the %s object for deletion (%s); "
+			     "leaving it for GC rather than deleting an object "
+			     "S3 may still reference\n", what,
+			     spdk_strerror(-rc));
+		return;
+	}
+
+	s3_data_key(ctx, uuid, key, sizeof(key));
+	rc = s3_delete(ctx->client, key, NULL, NULL);
+	if (rc != 0) {
+		SPDK_WARNLOG("Could not submit delete for the %s object "
+			     "(key=%s): %s\n", what, key, spdk_strerror(-rc));
+	}
 }
 
 /* ==========================================================================
@@ -1746,17 +1804,24 @@ s3_chunk_map_updated(void *cb_arg, const struct spdk_uuid *old_uuid, int status)
 	cio->has_old = !spdk_uuid_is_null(&cio->old_uuid);
 
 	if (cio->has_old) {
-		char old_key[S3_KEY_MAX];
+		if (ctx->jship) {
+			/* Deferred until S3 holds the new mapping, so there is
+			 * nothing left to wait for here. */
+			s3_retire_object(ctx, &cio->old_uuid, "superseded chunk");
+		} else {
+			char old_key[S3_KEY_MAX];
 
-		s3_data_key(ctx, &cio->old_uuid, old_key, sizeof(old_key));
-		rc = s3_delete(ctx->client, old_key, s3_chunk_old_deleted, cio);
-		if (rc == 0) {
-			/* Finish only once the delete completes, so the inflight
-			 * count covers the whole chain. */
-			return;
+			s3_data_key(ctx, &cio->old_uuid, old_key, sizeof(old_key));
+			rc = s3_delete(ctx->client, old_key,
+				       s3_chunk_old_deleted, cio);
+			if (rc == 0) {
+				/* Finish only once the delete completes, so the
+				 * inflight count covers the whole chain. */
+				return;
+			}
+			SPDK_WARNLOG("Failed to submit delete for superseded "
+				     "chunk: %d (leaked, GC will collect)\n", rc);
 		}
-		SPDK_WARNLOG("Failed to submit delete for superseded chunk: %d "
-			     "(leaked, GC will collect)\n", rc);
 	}
 
 	s3_chunk_io_finish(cio, 0);
@@ -2482,24 +2547,15 @@ static void
 s3_unmap_chunk_removed(void *cb_arg, const struct spdk_uuid *old_uuid, int status)
 {
 	struct s3_unmap_ctx *uctx = cb_arg;
-	int rc;
 
 	if (status == 0) {
-		char key[S3_KEY_MAX];
-
-		/* Best effort delete; on failure GC picks it up. Not waited on --
-		 * unmap semantics do not require the object to vanish
-		 * immediately.
+		/* Best effort; on failure GC picks it up. Not waited on -- unmap
+		 * semantics do not require the object to vanish immediately.
 		 *
-		 * The submit result is checked even though the outcome is not:
-		 * this call passed NULL for years while s3_delete() rejected NULL
-		 * callbacks, so it always failed here and never deleted anything. */
-		s3_data_key(uctx->ctx, old_uuid, key, sizeof(key));
-		rc = s3_delete(uctx->ctx->client, key, NULL, NULL);
-		if (rc != 0) {
-			SPDK_WARNLOG("Could not submit delete for unmapped chunk "
-				     "(key=%s): %s\n", key, spdk_strerror(-rc));
-		}
+		 * Retired rather than deleted for the same reason an overwrite's
+		 * old object is: until S3 has the journal record that removed the
+		 * mapping, a recovery from S3 would still name this object. */
+		s3_retire_object(uctx->ctx, old_uuid, "unmapped chunk");
 	} else if (status != -ENOENT) {
 		/* The journal write failed, so the mapping is still there and this
 		 * unmap did not take effect. Report it upwards: if blobstore
@@ -3186,11 +3242,61 @@ s3_bs_dev_wal_closed(void *cb_arg, int status)
 	spdk_io_device_unregister(ctx, s3_bs_dev_free_cb);
 }
 
+/* Everything after the journal has stopped producing records. */
+static void
+s3_bs_dev_close_log(struct s3_ctx *ctx)
+{
+	struct s3_wal *wal = ctx->wal;
+
+	if (wal) {
+		s3_wal_close(wal, s3_bs_dev_wal_closed, ctx);
+		return;
+	}
+
+	spdk_io_device_unregister(ctx, s3_bs_dev_free_cb);
+}
+
+static void
+s3_bs_dev_jship_drained(void *cb_arg, int status)
+{
+	struct s3_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		/* The local journal still holds every record, so this is not a
+		 * loss on *this* node -- but S3 is now behind, and a recovery
+		 * from S3 alone would come up without the tail. */
+		SPDK_WARNLOG("'%s': the chunk map journal could not be fully "
+			     "shipped to S3 before unload (%s); S3 recovery "
+			     "would miss the most recent mappings\n",
+			     ctx->prefix, spdk_strerror(-status));
+	}
+	s3_bs_dev_close_log(ctx);
+}
+
+/* Ship the rest of the journal, then close the log.
+ *
+ * Here rather than earlier because this is the first point at which no new
+ * journal records can appear: blobstore is gone, the flusher is destroyed, and
+ * the retry queue has been dropped. Anything still unshipped is final.
+ *
+ * Before the WAL close, because the WAL close is what releases the log the
+ * flusher wrote through, and a drain that still had chunks to flush would need
+ * it. (It does not -- the flusher is already gone -- but the ordering costs
+ * nothing and removes the question.) */
+static void
+s3_bs_dev_drain_jship(struct s3_ctx *ctx)
+{
+	if (!ctx->jship) {
+		s3_bs_dev_close_log(ctx);
+		return;
+	}
+	s3_jship_drain(ctx->jship, s3_bs_dev_jship_drained, ctx);
+}
+
 static void
 s3_bs_dev_flusher_drained(void *cb_arg, int status)
 {
 	struct s3_ctx *ctx = cb_arg;
-	struct s3_wal *wal = ctx->wal;
 
 	if (status != 0) {
 		/* -ETIMEDOUT means dirty chunks are left behind. Not a loss --
@@ -3207,12 +3313,7 @@ s3_bs_dev_flusher_drained(void *cb_arg, int status)
 
 	s3_bs_dev_drop_retries(ctx);
 
-	if (wal) {
-		s3_wal_close(wal, s3_bs_dev_wal_closed, ctx);
-		return;
-	}
-
-	spdk_io_device_unregister(ctx, s3_bs_dev_free_cb);
+	s3_bs_dev_drain_jship(ctx);
 }
 
 static void
@@ -3230,7 +3331,7 @@ s3_bs_dev_teardown_wal_done(void *cb_arg, int status)
 		return;
 	}
 	s3_bs_dev_drop_retries(ctx);
-	spdk_io_device_unregister(ctx, s3_bs_dev_free_cb);
+	s3_bs_dev_drain_jship(ctx);
 }
 
 static void s3_bs_dev_teardown(struct s3_ctx *ctx);
@@ -3373,9 +3474,9 @@ s3_bs_dev_teardown(struct s3_ctx *ctx)
 
 	s3_bs_dev_drop_retries(ctx);
 
-	/* Asynchronous: s3_bs_dev_free_cb fires only after all channels are
-	 * returned. */
-	spdk_io_device_unregister(ctx, s3_bs_dev_free_cb);
+	/* Asynchronous, both of them: the jship drain waits for S3, and
+	 * s3_bs_dev_free_cb fires only after all channels are returned. */
+	s3_bs_dev_drain_jship(ctx);
 }
 
 static void
@@ -3690,12 +3791,7 @@ ingest_bound(void *cb_arg, const struct spdk_uuid *old_uuid, int status)
 		return;
 	}
 
-	if (old_uuid && !spdk_uuid_is_null(old_uuid)) {
-		char old_key[S3_KEY_MAX];
-
-		s3_data_key(ctx, old_uuid, old_key, sizeof(old_key));
-		s3_delete(ctx->client, old_key, NULL, NULL);
-	}
+	s3_retire_object(ctx, old_uuid, "superseded ingest");
 
 	if (ctx->cache) {
 		struct s3_cache_object_id source = {
@@ -4155,28 +4251,22 @@ s3_flush_map_updated(void *cb_arg, const struct spdk_uuid *old_uuid, int status)
 		return;
 	}
 
-	if (!spdk_uuid_is_null(old_uuid)) {
-		char old_key[S3_KEY_MAX];
-		int rc;
-
-		/* Best effort and deliberately not waited on: the mapping is
-		 * already durable, so a failed delete only leaves an orphan for
-		 * GC, while waiting would add a round trip to every flush.
-		 *
-		 * "Not waited on" is not the same as "not checked". This is the
-		 * hottest delete in the system -- every overwrite of a flushed
-		 * chunk goes through it -- and it spent months failing at the
-		 * submit call, because s3_delete() rejected the NULL callback and
-		 * nobody looked at the return value. Every overwritten chunk leaked
-		 * its old object. */
-		s3_data_key(ctx, old_uuid, old_key, sizeof(old_key));
-		rc = s3_delete(ctx->client, old_key, NULL, NULL);
-		if (rc != 0) {
-			SPDK_WARNLOG("Could not submit delete for the superseded "
-				     "object (key=%s): %s\n",
-				     old_key, spdk_strerror(-rc));
-		}
-	}
+	/* Best effort and deliberately not waited on: the mapping is already
+	 * durable, so a failed delete only leaves an orphan for GC, while
+	 * waiting would add a round trip to every flush.
+	 *
+	 * "Not waited on" is not the same as "not checked". This is the hottest
+	 * delete in the system -- every overwrite of a flushed chunk goes
+	 * through it -- and it spent months failing at the submit call, because
+	 * s3_delete() rejected the NULL callback and nobody looked at the return
+	 * value. Every overwritten chunk leaked its old object.
+	 *
+	 * It is also the delete that made S3-only recovery impossible: "durable"
+	 * here means durable in the *local* journal, so a node lost right after
+	 * this point left S3 with a checkpoint still naming an object this line
+	 * had already removed. s3_retire_object() holds it back until S3 has the
+	 * replacement. */
+	s3_retire_object(ctx, old_uuid, "superseded");
 
 	s3_flush_finish(fc, 0);
 }
@@ -5389,6 +5479,17 @@ ckpt_saved(void *cb_arg, int status)
 		return;
 	}
 
+	/* The snapshot is in S3, so S3 now covers every mapping up to this LSN on
+	 * its own: the segments at or below it are redundant and the objects
+	 * waiting on them can go.
+	 *
+	 * Deliberately before the super block update rather than after. The
+	 * attach path takes the *higher* of the super block's LSN and the LSN in
+	 * the checkpoint object (lvs_attach_checkpoint_loaded), precisely because
+	 * a crash between these two steps is normal -- so the uploaded snapshot
+	 * is the floor from here on, whether or not the super block says so. */
+	s3_jship_checkpointed(ctx->jship, ctx->ckpt_lsn_pending);
+
 	s3_local_dev_update_checkpoint(ctx->local_dev, ctx->ckpt_gen,
 				       ctx->ckpt_lsn_pending,
 				       ckpt_super_updated, ctx);
@@ -5431,6 +5532,11 @@ ckpt_start(struct s3_ctx *ctx, bool forced)
 		return -ESHUTDOWN;
 	}
 	if (ctx->ckpt_in_flight) {
+		return -EBUSY;
+	}
+	if (ctx->ckpt_held) {
+		/* -EBUSY rather than -EAGAIN: an explicit request must not be
+		 * told "nothing to do" while the map is half rebuilt. */
 		return -EBUSY;
 	}
 
@@ -5553,6 +5659,33 @@ s3_bs_dev_checkpoint(struct spdk_bs_dev *bs_dev, s3_bs_dev_cb cb_fn, void *cb_ar
 	}
 }
 
+void
+s3_bs_dev_hold_checkpoints(struct spdk_bs_dev *bs_dev, bool hold)
+{
+	struct s3_ctx *ctx = (struct s3_ctx *)bs_dev;
+
+	if (ctx) {
+		ctx->ckpt_held = hold;
+	}
+}
+
+void
+s3_bs_dev_seed_checkpoint(struct spdk_bs_dev *bs_dev, uint64_t gen,
+			  uint64_t lsn)
+{
+	struct s3_ctx *ctx = (struct s3_ctx *)bs_dev;
+
+	if (!ctx) {
+		return;
+	}
+	if (gen > ctx->ckpt_gen) {
+		ctx->ckpt_gen = gen;
+	}
+	if (lsn > ctx->ckpt_lsn_done) {
+		ctx->ckpt_lsn_done = lsn;
+	}
+}
+
 int
 s3_bs_dev_attach_journal(struct spdk_bs_dev *bs_dev, struct s3_journal *journal,
 			 struct s3_local_dev *local_dev)
@@ -5567,6 +5700,12 @@ s3_bs_dev_attach_journal(struct spdk_bs_dev *bs_dev, struct s3_journal *journal,
 	 * in through here rather than wired up by the caller. Without it the map
 	 * is memory-only and the lvstore cannot be re-attached after a restart. */
 	s3_chunk_map_set_journal(ctx->chunk_map, journal);
+
+	/* A jship attached before the journal still has to get its records. */
+	if (ctx->jship && journal) {
+		s3_journal_set_durable_listener(journal, s3_jship_on_durable,
+						ctx->jship);
+	}
 
 	ctx->local_dev = local_dev;
 
@@ -5608,6 +5747,34 @@ s3_bs_dev_attach_journal(struct spdk_bs_dev *bs_dev, struct s3_journal *journal,
 }
 
 int
+s3_bs_dev_attach_jship(struct spdk_bs_dev *bs_dev, struct s3_jship *jship)
+{
+	struct s3_ctx *ctx = (struct s3_ctx *)bs_dev;
+	struct s3_journal *journal;
+
+	if (!ctx || !jship) {
+		return -EINVAL;
+	}
+	if (ctx->jship) {
+		return -EALREADY;
+	}
+
+	ctx->jship = jship;
+
+	/* Every record the journal makes durable has to reach S3, so the listener
+	 * goes on now -- before the first write can be acknowledged. The order
+	 * against attach_journal() does not matter: whichever runs second wires
+	 * the two together. */
+	journal = s3_chunk_map_get_journal(ctx->chunk_map);
+	if (journal) {
+		s3_journal_set_durable_listener(journal, s3_jship_on_durable,
+						jship);
+	}
+
+	return 0;
+}
+
+int
 s3_bs_dev_journal_apply(struct spdk_bs_dev *bs_dev,
 			const struct s3_journal_record *rec)
 {
@@ -5615,6 +5782,22 @@ s3_bs_dev_journal_apply(struct spdk_bs_dev *bs_dev,
 
 	if (!ctx || !rec) {
 		return -EINVAL;
+	}
+
+	/* A record the *local* journal still holds but S3 does not has to be
+	 * shipped, or S3's view stays behind for good. Handing it over here
+	 * covers both replays with one call: s3_jship_backfill() ignores
+	 * anything S3 already has, and it is a no-op while the records are
+	 * coming out of S3 in the first place. */
+	if (ctx->jship) {
+		int rc = s3_jship_backfill(ctx->jship, rec);
+
+		if (rc != 0) {
+			SPDK_WARNLOG("'%s': could not queue replayed LSN %" PRIu64
+				     " for upload to S3 (%s); it stays local until "
+				     "the next checkpoint\n", ctx->prefix,
+				     rec->lsn, spdk_strerror(-rc));
+		}
 	}
 
 	switch (rec->op) {
@@ -5705,6 +5888,25 @@ s3_bs_dev_get_stats(struct spdk_bs_dev *bs_dev, struct s3_bs_dev_stats *out)
 	struct s3_journal *j = s3_chunk_map_get_journal(ctx->chunk_map);
 	out->journal_used_bytes = s3_journal_get_used_bytes(j);
 	out->journal_capacity_bytes = s3_journal_get_capacity_bytes(j);
+
+	if (ctx->jship) {
+		struct s3_jship_stats jstats = {};
+
+		s3_jship_get_stats(ctx->jship, &jstats);
+		out->jship_attached = true;
+		out->jship_s3_lsn = jstats.s3_lsn;
+		out->jship_lag_lsn = jstats.resolved_lsn > jstats.s3_lsn ?
+				     jstats.resolved_lsn - jstats.s3_lsn : 0;
+		out->jship_segments_live = jstats.segments_live;
+		out->jship_segments_uploaded = jstats.segments_uploaded;
+		out->jship_upload_failures = jstats.segment_upload_failures;
+		out->jship_segments_deleted = jstats.segments_deleted;
+		out->jship_records_uploaded = jstats.records_uploaded;
+		out->jship_records_pending = jstats.records_pending;
+		out->jship_retires_pending = jstats.retires_pending;
+		out->jship_retires_released = jstats.retires_released;
+		out->jship_retires_dropped = jstats.retires_dropped;
+	}
 
 	out->overlay_bytes       = s3_overlay_get_bytes(ctx->overlay);
 	out->overlay_live_chunks = s3_overlay_get_live_chunks(ctx->overlay);

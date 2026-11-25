@@ -117,6 +117,16 @@ int s3_writeback_discard(const char *lvstore_name,
 			 const uint8_t *instance_id);
 
 /*
+ * Would s3_writeback_discard() succeed? Every check it makes -- validation,
+ * instance match, the exclusive lock -- and then stops short of the unlink.
+ * Same return values (-ENOENT when there is no ring). For a caller that must
+ * learn whether the discard will be refused before committing to something
+ * else, and does the discard itself only once nothing can fail any more.
+ */
+int s3_writeback_discard_check(const char *lvstore_name,
+			       const uint8_t *instance_id);
+
+/*
  * Copy and checksum a record before release-publishing it. WRITE requires a
  * non-NULL payload and payload_len; ZEROES and UNMAP require neither.
  * Returns -ENOSPC when the complete aligned record (and wrap padding) does not

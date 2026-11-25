@@ -184,6 +184,42 @@ void s3_checkpoint_load(struct s3_client *client, const char *lvs_name,
 			struct s3_chunk_map *map,
 			s3_checkpoint_load_cb cb_fn, void *cb_arg);
 
+/* What the header of a checkpoint says about the lvstore that wrote it. */
+struct s3_ckpt_info {
+	uint32_t         chunk_size;
+	struct spdk_uuid lvs_uuid;
+	uint64_t         checkpoint_lsn;
+	uint64_t         gen;
+	uint64_t         num_entries;
+};
+
+typedef void (*s3_checkpoint_probe_cb)(void *cb_arg,
+				       const struct s3_ckpt_info *info,
+				       int status);
+
+/**
+ * Read just the header of `<lvs_name>/meta/checkpoint`.
+ *
+ * This exists for one caller: rebuilding a local device that does not exist
+ * yet. Formatting one requires the chunk_size the lvstore was created with, and
+ * s3_checkpoint_load() cannot supply it -- it needs a chunk map to apply the
+ * entries to, and building that map is precisely what requires the chunk_size.
+ * So the header is read on its own first, the device is formatted from it, and
+ * the full load then runs against the map that becomes possible.
+ *
+ * Unlike s3_checkpoint_load(), *a missing object is reported as -ENOENT*. For a
+ * normal attach "no checkpoint yet" is an ordinary state, but a rebuild has no
+ * other source for the geometry, so there it is a hard failure.
+ *
+ * One fixed-size GET, no HEAD: the header is a fixed 64 bytes, so its size does
+ * not have to be learned first. A short object fails with -EILSEQ.
+ *
+ * \c info is owned by the caller's stack frame during the callback only, and is
+ * NULL unless status is 0.
+ */
+void s3_checkpoint_probe(struct s3_client *client, const char *lvs_name,
+			 s3_checkpoint_probe_cb cb_fn, void *cb_arg);
+
 #ifdef __cplusplus
 }
 #endif

@@ -288,4 +288,61 @@ uint64_t s3_journal_get_used_bytes(struct s3_journal *journal);
  */
 uint64_t s3_journal_get_capacity_bytes(struct s3_journal *journal);
 
+/**
+ * Highest LSN assigned so far, including records whose write has not completed
+ * yet. 0 on an empty journal.
+ */
+uint64_t s3_journal_get_last_lsn(struct s3_journal *journal);
+
+/**
+ * Move the LSN cursor forward so the next record is numbered above \c lsn.
+ *
+ * For one caller: a journal that was just formatted on a replacement local
+ * device, while S3 still holds shipped segments from the device it replaces.
+ * A fresh journal starts numbering at 1, so without this the new records would
+ * reuse LSNs that the segment chain in S3 already covers -- and since a segment
+ * key is its LSN range, the next upload would claim a range it does not hold,
+ * leaving the chain silently inconsistent.
+ *
+ * Only ever moves forward: a \c lsn below the current cursor is a no-op and
+ * reports success, so callers can pass "whatever S3 had" unconditionally.
+ *
+ * Must be called before any append. Returns -EBUSY if appends are in flight,
+ * since those have already been given numbers.
+ */
+int s3_journal_seed_lsn(struct s3_journal *journal, uint64_t lsn);
+
+/**
+ * Validate a record the same way replay does: non-zero LSN, a known op, and a
+ * matching CRC. Exposed for readers of copies of the journal held elsewhere
+ * (the segments shipped to S3, see s3_jship.h).
+ */
+bool s3_journal_record_is_valid(const struct s3_journal_record *rec);
+
+/**
+ * Learn the fate of every appended record, in LSN order.
+ *
+ * \param rec           a record that just became durable, or NULL when the
+ *                      batch ending at \c resolved_lsn failed
+ * \param resolved_lsn  every LSN up to and including this one has now either
+ *                      been reported durable or failed. Only ever grows.
+ *
+ * Runs *before* the append callbacks of the same batch, so by the time a caller
+ * hears that its record is durable the listener already knows about it too.
+ *
+ * A failed record is reported as failed even though, as journal_write_done()
+ * explains, its bytes may still reach the disk with the next block write. That
+ * is the same answer its caller got, and the caller acted on it: the mapping was
+ * never committed. A copy of the journal that leaves it out agrees with the
+ * in-memory map, which is the point.
+ *
+ * Owner thread only, like everything else here. Pass NULL to detach.
+ */
+typedef void (*s3_journal_durable_cb)(void *arg,
+				      const struct s3_journal_record *rec,
+				      uint64_t resolved_lsn);
+
+void s3_journal_set_durable_listener(struct s3_journal *journal,
+				     s3_journal_durable_cb fn, void *arg);
+
 #endif /* S3LVOL_JOURNAL_H */

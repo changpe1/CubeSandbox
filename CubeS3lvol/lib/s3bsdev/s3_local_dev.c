@@ -31,6 +31,19 @@ struct s3_local_dev {
 	struct s3_region         regions[S3_REGION_COUNT];
 	struct s3_super_block    super;
 
+	/* Shadow of the *entire* first block, not just the super block.
+	 *
+	 * The super block no longer has that block to itself -- the incarnation
+	 * record lives in its tail (see s3_local_dev.h) -- and the device cannot
+	 * be read-modify-written for each update, because every writer here is on
+	 * a callback chain and one of them runs on the data plane. So the whole
+	 * block is kept in memory: filled by format or open, updated in place by
+	 * whichever field changed, and written out complete.
+	 *
+	 * This replaced a freshly zeroed buffer holding only the super block,
+	 * which would have erased the incarnation record on every checkpoint. */
+	uint8_t                  block0[S3_SUPER_SIZE];
+
 	/* Thread that opened the bdevs. Channels are per-thread, so using them
 	 * from another thread is a bug. */
 	struct spdk_thread      *owner_thread;
@@ -51,6 +64,35 @@ s3_super_calc_crc(const struct s3_super_block *sb)
 	tmp.crc = 0;
 
 	return spdk_crc32c_update(&tmp, sizeof(tmp), ~0u);
+}
+
+static uint32_t
+s3_gen_calc_crc(const struct s3_lvs_generation *gen)
+{
+	struct s3_lvs_generation tmp;
+
+	memcpy(&tmp, gen, sizeof(tmp));
+	tmp.crc = 0;
+
+	return spdk_crc32c_update(&tmp, sizeof(tmp), ~0u);
+}
+
+/* Where the incarnation record sits inside the block-0 shadow. One accessor
+ * rather than the offset arithmetic repeated at each use. */
+static struct s3_lvs_generation *
+s3_gen_in_block0(struct s3_local_dev *dev)
+{
+	return (struct s3_lvs_generation *)(dev->block0 + S3_GEN_OFFSET);
+}
+
+/* Fold the in-memory super block into the block-0 shadow and recompute its CRC.
+ * Called immediately before every write of that block, so the shadow is never
+ * the stale one of the two. */
+static void
+s3_block0_refresh_super(struct s3_local_dev *dev)
+{
+	dev->super.crc = s3_super_calc_crc(&dev->super);
+	memcpy(dev->block0, &dev->super, sizeof(dev->super));
 }
 
 /* ==========================================================================
@@ -277,10 +319,11 @@ format_super_written(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 		return;
 	}
 
-	/* Zero the journal head so a scan can tell "there are no records here".
-	 * Only the first block is cleared -- replay stops at the first invalid
-	 * record, so there is no need to wipe the whole region (it can be
-	 * hundreds of MiB, which would make formatting very slow). */
+	/* Zero the journal head so a scan can tell "there are no records here"
+	 * even if nothing else touches the region. Every caller in this tree
+	 * goes on to s3_journal_create(), which zeroes the *whole* region --
+	 * that is what keeps a previous format's blocks from being replayed
+	 * once the new journal grows past its first block; see there. */
 	memset(ctx->buf, 0, S3_SUPER_SIZE);
 
 	rc = spdk_bdev_write(dev->wal_desc, dev->wal_ch, ctx->buf,
@@ -290,6 +333,95 @@ format_super_written(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 		SPDK_ERRLOG("Failed to submit journal head clear: %d\n", rc);
 		format_ctx_finish(ctx, rc);
 	}
+}
+
+/* super -> journal -> WAL ring, in bytes from the start of the WAL bdev. The
+ * one place the size of the fixed part of the layout is computed, so that
+ * s3_local_dev_format_check() cannot pass a device format then refuses. */
+static uint64_t
+format_fixed_size(const struct s3_local_dev_format_opts *opts,
+		  uint64_t *out_journal, uint64_t *out_wal)
+{
+	uint64_t journal_size, wal_size;
+
+	journal_size = opts->journal_size ? opts->journal_size :
+		       S3_JOURNAL_DEFAULT_SIZE;
+	wal_size = opts->wal_size ? opts->wal_size : S3_WAL_DEFAULT_SIZE;
+
+	/* Round both up to 4 KiB so every region offset stays block aligned. */
+	journal_size = SPDK_ALIGN_CEIL(journal_size, S3_SUPER_SIZE);
+	wal_size     = SPDK_ALIGN_CEIL(wal_size, S3_SUPER_SIZE);
+
+	if (out_journal) {
+		*out_journal = journal_size;
+	}
+	if (out_wal) {
+		*out_wal = wal_size;
+	}
+	return S3_SUPER_SIZE + journal_size + wal_size;
+}
+
+int
+s3_local_dev_format_check(const struct s3_local_dev_format_opts *opts)
+{
+	struct spdk_bdev_desc *desc = NULL;
+	struct spdk_bdev *bdev;
+	uint64_t need, have;
+	uint32_t bs;
+	int rc;
+
+	if (!opts || !opts->wal_bdev_name || !opts->lvs_name ||
+	    opts->capacity_bytes == 0) {
+		return -EINVAL;
+	}
+	if (strlen(opts->lvs_name) >= S3_LVS_NAME_MAX) {
+		SPDK_ERRLOG("lvstore name '%s' does not fit in the super block "
+			    "(max %d characters)\n", opts->lvs_name,
+			    S3_LVS_NAME_MAX - 1);
+		return -ENAMETOOLONG;
+	}
+
+	/* Opened with write=true and closed again at once: format itself needs
+	 * exclusive write access, so checking with write=false would let a bdev
+	 * already claimed by another lvstore pass precheck and fail only after
+	 * a rebuild has published its new generation. */
+	rc = spdk_bdev_open_ext(opts->wal_bdev_name, true,
+				s3_local_dev_event_cb, NULL, &desc);
+	if (rc != 0) {
+		SPDK_ERRLOG("Could not open WAL bdev '%s': %s\n",
+			    opts->wal_bdev_name, spdk_strerror(-rc));
+		return rc;
+	}
+	bdev = spdk_bdev_desc_get_bdev(desc);
+	bs   = spdk_bdev_get_block_size(bdev);
+	have = (uint64_t)bs * spdk_bdev_get_num_blocks(bdev);
+	need = format_fixed_size(opts, NULL, NULL);
+	spdk_bdev_close(desc);
+
+	if (S3_SUPER_SIZE % bs != 0) {
+		SPDK_ERRLOG("WAL bdev '%s' block size %u does not divide %d\n",
+			    opts->wal_bdev_name, bs, S3_SUPER_SIZE);
+		return -EINVAL;
+	}
+	if (need > have) {
+		SPDK_ERRLOG("WAL bdev '%s' too small: need %" PRIu64 " bytes for "
+			    "super+journal+WAL, have %" PRIu64 "\n",
+			    opts->wal_bdev_name, need, have);
+		return -ENOSPC;
+	}
+
+	if (opts->cache_bdev_name &&
+	    strcmp(opts->cache_bdev_name, opts->wal_bdev_name) != 0) {
+		rc = spdk_bdev_open_ext(opts->cache_bdev_name, true,
+					s3_local_dev_event_cb, NULL, &desc);
+		if (rc != 0) {
+			SPDK_ERRLOG("Could not open cache bdev '%s': %s\n",
+				    opts->cache_bdev_name, spdk_strerror(-rc));
+			return rc;
+		}
+		spdk_bdev_close(desc);
+	}
+	return 0;
 }
 
 void
@@ -319,14 +451,7 @@ s3_local_dev_format(const struct s3_local_dev_format_opts *opts,
 		return;
 	}
 
-	journal_size = opts->journal_size ? opts->journal_size :
-		       S3_JOURNAL_DEFAULT_SIZE;
-	wal_size = opts->wal_size ? opts->wal_size : S3_WAL_DEFAULT_SIZE;
-
-	/* Round both up to 4 KiB so every region offset below stays block
-	 * aligned. */
-	journal_size = SPDK_ALIGN_CEIL(journal_size, S3_SUPER_SIZE);
-	wal_size     = SPDK_ALIGN_CEIL(wal_size, S3_SUPER_SIZE);
+	(void)format_fixed_size(opts, &journal_size, &wal_size);
 
 	dev = calloc(1, sizeof(*dev));
 	if (!dev) {
@@ -411,7 +536,13 @@ s3_local_dev_format(const struct s3_local_dev_format_opts *opts,
 	 * is written from the beginning. */
 	dev->super.checkpoint_gen = 0;
 	dev->super.checkpoint_lsn = 0;
-	dev->super.crc = s3_super_calc_crc(&dev->super);
+
+	/* dev came from calloc, so folding the super block into the shadow
+	 * leaves the rest of the block zeroed -- which is what a fresh disk has
+	 * to be written with. In particular it clears any incarnation record
+	 * left by whatever used this device before: a formatted disk belongs to
+	 * no generation until one is stamped on it. */
+	s3_block0_refresh_super(dev);
 
 	ctx = calloc(1, sizeof(*ctx));
 	if (!ctx) {
@@ -440,7 +571,7 @@ s3_local_dev_format(const struct s3_local_dev_format_opts *opts,
 		format_ctx_finish(ctx, -ENOMEM);
 		return;
 	}
-	memcpy(ctx->buf, &dev->super, sizeof(dev->super));
+	memcpy(ctx->buf, dev->block0, S3_SUPER_SIZE);
 
 	rc = spdk_bdev_write(dev->wal_desc, dev->wal_ch, ctx->buf,
 			     dev->regions[S3_REGION_SUPER].offset, S3_SUPER_SIZE,
@@ -543,6 +674,11 @@ open_super_read(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 		open_ctx_finish(ctx, -EINVAL);
 		return;
 	}
+
+	/* Keep the whole block, not just the super block: the incarnation record
+	 * in its tail has to survive the next write of this block, and that
+	 * write takes its bytes from here. */
+	memcpy(dev->block0, ctx->buf, S3_SUPER_SIZE);
 
 	memcpy(&dev->super, sb, sizeof(dev->super));
 	/* A CRC-valid super block should already carry a terminator, but the name
@@ -681,13 +817,16 @@ s3_local_dev_get_super(struct s3_local_dev *dev)
 }
 
 /* ==========================================================================
- * Rewriting the super block in place
+ * Rewriting the first block in place
  *
- * Two callers update fields after formatting -- the checkpoint pointer and the
- * lvstore uuid -- and both need the same "recompute the CRC, write the whole
- * 4 KiB block, report through a callback" sequence. Sharing it keeps the CRC
- * step from being forgotten in one of them, which would produce a disk that
- * fails its own validation on the next open.
+ * Three callers update fields after formatting -- the checkpoint pointer, the
+ * lvstore uuid and the incarnation -- and all of them need the same "recompute
+ * the CRC, write the whole 4 KiB block, report through a callback" sequence.
+ * Sharing it keeps the CRC step from being forgotten in one of them, which
+ * would produce a disk that fails its own validation on the next open.
+ *
+ * The block carries both the super block and the incarnation record, and this
+ * writes it from dev->block0, so each caller only has to update its own part.
  * ========================================================================== */
 
 struct super_write_ctx {
@@ -719,8 +858,10 @@ super_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	}
 }
 
-/* Persist dev->super as it currently stands. The caller has already modified the
- * in-memory copy; this recomputes the CRC over it and writes it out. */
+/* Persist the first block as it currently stands. The caller has already
+ * modified the in-memory copy -- dev->super, or the record inside dev->block0 --
+ * and this folds the super block in, recomputes its CRC and writes the block
+ * out. */
 static void
 super_write(struct s3_local_dev *dev, const char *what,
 	    s3_local_dev_cb cb_fn, void *cb_arg)
@@ -728,7 +869,7 @@ super_write(struct s3_local_dev *dev, const char *what,
 	struct super_write_ctx *ctx;
 	int rc;
 
-	dev->super.crc = s3_super_calc_crc(&dev->super);
+	s3_block0_refresh_super(dev);
 
 	ctx = calloc(1, sizeof(*ctx));
 	if (!ctx) {
@@ -749,7 +890,7 @@ super_write(struct s3_local_dev *dev, const char *what,
 		}
 		return;
 	}
-	memcpy(ctx->buf, &dev->super, sizeof(dev->super));
+	memcpy(ctx->buf, dev->block0, S3_SUPER_SIZE);
 
 	rc = spdk_bdev_write(dev->wal_desc, dev->wal_ch, ctx->buf,
 			     dev->regions[S3_REGION_SUPER].offset, S3_SUPER_SIZE,
@@ -805,4 +946,97 @@ s3_local_dev_set_lvs_uuid(struct s3_local_dev *dev,
 
 	spdk_uuid_copy(&dev->super.lvs_uuid, lvs_uuid);
 	super_write(dev, "the lvstore uuid", cb_fn, cb_arg);
+}
+
+int
+s3_local_dev_get_incarnation(struct s3_local_dev *dev,
+			     struct spdk_uuid *out_uuid,
+			     uint64_t *out_incarnation)
+{
+	const struct s3_lvs_generation *gen;
+	uint32_t crc;
+
+	if (!dev || !out_incarnation) {
+		return -EINVAL;
+	}
+
+	gen = s3_gen_in_block0(dev);
+
+	/* A disk formatted by a build that predates this record has zeroes here,
+	 * which fails on the magic. */
+	if (gen->magic != S3_GEN_MAGIC) {
+		return -ENOENT;
+	}
+	if (gen->version != S3_GEN_VERSION) {
+		/* Deliberately *not* -EPROTO escalated here. The caller treats
+		 * -ENOENT as "stamp the value S3 holds", which overwrites this
+		 * record with one this build understands -- the right outcome for
+		 * a disk that visited a newer build and came back. The newer
+		 * build's own check is what protects it while it is in use. */
+		SPDK_WARNLOG("Local device carries an incarnation record of "
+			     "version %u (this build understands %d); treating "
+			     "the disk as having none\n",
+			     gen->version, S3_GEN_VERSION);
+		return -ENOENT;
+	}
+
+	crc = s3_gen_calc_crc(gen);
+	if (crc != gen->crc) {
+		/* Not "none". A disk with no record gets S3's value stamped on
+		 * it and is let through, which for a record that *was* there
+		 * would let a superseded disk through on the strength of its
+		 * own damage. Block 0 is written whole, so this is not a torn
+		 * write the super block CRC would have let past either. */
+		SPDK_ERRLOG("Incarnation record CRC mismatch on the local device "
+			    "(got %08x, computed %08x)\n", gen->crc, crc);
+		return -EILSEQ;
+	}
+	if (gen->incarnation == 0) {
+		/* Same reasoning: a valid record that says 0 was not written by
+		 * s3_local_dev_set_incarnation(), which refuses 0. */
+		SPDK_ERRLOG("Incarnation record on the local device holds 0, "
+			    "which is not a valid generation\n");
+		return -EILSEQ;
+	}
+
+	if (out_uuid) {
+		spdk_uuid_copy(out_uuid, &gen->lvs_uuid);
+	}
+	*out_incarnation = gen->incarnation;
+	return 0;
+}
+
+void
+s3_local_dev_set_incarnation(struct s3_local_dev *dev,
+			     const struct spdk_uuid *lvs_uuid,
+			     uint64_t incarnation,
+			     s3_local_dev_cb cb_fn, void *cb_arg)
+{
+	struct s3_lvs_generation *gen;
+	char host[S3_GEN_NODE_MAX] = {0};
+
+	if (!dev || incarnation == 0) {
+		if (cb_fn) {
+			cb_fn(cb_arg, -EINVAL);
+		}
+		return;
+	}
+
+	gen = s3_gen_in_block0(dev);
+
+	memset(gen, 0, sizeof(*gen));
+	gen->magic       = S3_GEN_MAGIC;
+	gen->version     = S3_GEN_VERSION;
+	gen->incarnation = incarnation;
+	if (lvs_uuid) {
+		spdk_uuid_copy(&gen->lvs_uuid, lvs_uuid);
+	}
+	gen->written_unix_sec = (uint64_t)time(NULL);
+	if (gethostname(host, sizeof(host) - 1) != 0) {
+		snprintf(host, sizeof(host), "unknown");
+	}
+	snprintf(gen->node, sizeof(gen->node), "%s", host);
+	gen->crc = s3_gen_calc_crc(gen);
+
+	super_write(dev, "the incarnation record", cb_fn, cb_arg);
 }

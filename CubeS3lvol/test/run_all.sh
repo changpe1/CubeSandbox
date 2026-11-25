@@ -80,11 +80,21 @@ done
 # Tally
 #
 # Assertion counts come from the suites' own summary lines, which are not in one
-# format: s3_flush_test omits the "result:" prefix, and the scripts use the
-# English "result: N passed, M failed" form. Both are parsed rather than
-# unified, because rewriting eight suites' output to tidy up a report is a poor
-# trade -- and a suite whose line cannot be parsed is reported as such instead of
-# being counted as zero.
+# format: the scripts use "result: N passed, M failed", s3_flush_test drops the
+# "result:" and keeps the "===" rule, and s3_jship_test and s3_list_xml_test
+# print the bare "N passed, M failed". All three are parsed rather than unified,
+# because rewriting eight suites' output to tidy up a report is a poor trade --
+# and a suite whose line cannot be parsed is reported as such instead of being
+# counted as zero.
+#
+# The bare form is anchored at both ends, unlike the other two. Without the
+# anchors it would match a sentence that merely mentions a count, and the whole
+# point of this tally is that it cannot quietly read the wrong number.
+#
+# This is worth not getting wrong in the other direction either: the two suites
+# above were added to the run and *reported as failures* -- "no summary line" --
+# while both were passing 72/0 and 32/0. A report that cries wolf is how real
+# failures start getting skimmed past.
 # --------------------------------------------------------------------------
 PASS_TOTAL=0
 FAIL_TOTAL=0
@@ -104,6 +114,7 @@ parse_counts()
 	sed -n \
 	    -e 's/.*result:[[:space:]]*\([0-9]\+\)[[:space:]]*passed,[[:space:]]*\([0-9]\+\)[[:space:]]*failed.*/\1 \2/p' \
 	    -e 's/.*===[[:space:]]*\([0-9]\+\)[[:space:]]*passed,[[:space:]]*\([0-9]\+\)[[:space:]]*failed.*/\1 \2/p' \
+	    -e 's/^\([0-9]\+\)[[:space:]]*passed,[[:space:]]*\([0-9]\+\)[[:space:]]*failed[[:space:]]*$/\1 \2/p' \
 	    | tail -1
 }
 
@@ -309,9 +320,9 @@ if [ "${MODE}" = list ]; then
 	echo "offline tools:       s3_bucket_selftest isa_baseline rpc_py38_compat replay_registry"
 	echo "offline integration: spawner thread_bounce journal wal cache flush export"
 	echo "                     statefile local_dev checkpoint export_swap export_read"
-	echo "                     copy_xml pending_persist active_nsid"
+	echo "                     copy_xml pending_persist active_nsid jship list_xml"
 	echo "with S3:             s3_client_test s3_bs_dev_test"
-	echo "dataplane:           dataplane recovery snapshot export srcdel selfimport shared_chain import_fanout"
+	echo "dataplane:           dataplane recovery s3_rebuild snapshot export srcdel selfimport shared_chain import_fanout"
 	echo "                     derived decouple_queue snapshot_cancel snapshot_converge"
 	echo "                     agent_template cubecow_client snapdelete pending_delete"
 	echo "                     fs hot_upgrade hot_upgrade_orchestrator hot_upgrade_negative"
@@ -395,7 +406,8 @@ for t in s3_spawner_test s3_thread_bounce_test s3_journal_test s3_wal_test \
 	 s3_local_dev_test s3_checkpoint_test s3_export_swap_test \
 	 s3_export_read_test s3_preheat_test s3_copy_xml_test s3_pending_persist_test \
 	 s3_active_nsid_test s3_dynamic_json_test s3_bstore_test \
-	 s3_registry_persist_test s3_owner_test s3_nvmf_state_test; do
+	 s3_registry_persist_test s3_owner_test s3_nvmf_state_test \
+	 s3_jship_test s3_list_xml_test; do
 	run_suite "${t}" "./test/integration/${t}"
 done
 echo ""
@@ -496,7 +508,7 @@ else:
 
 if [ "${MODE}" != all ]; then
 	echo "--- dataplane: skipped, $([ "${MODE}" = offline ] && echo --offline || echo --no-dataplane)"
-	for t in dataplane recovery snapshot export srcdel selfimport derived \
+	for t in dataplane recovery s3_rebuild snapshot export srcdel selfimport derived \
 		 decouple_queue snapshot_cancel snapshot_converge agent_template shared_chain \
 		 import_fanout preheat cubecow_client snapdelete pending_delete fs hot_upgrade \
 		 hot_upgrade_orchestrator hot_upgrade_negative guards activation control; do
@@ -506,7 +518,7 @@ else
 	BLOCKER="$(dataplane_blocker)"
 	if [ -n "${BLOCKER}" ]; then
 		echo "--- dataplane"
-		for t in dataplane recovery snapshot export srcdel selfimport derived \
+		for t in dataplane recovery s3_rebuild snapshot export srcdel selfimport derived \
 			 decouple_queue snapshot_cancel snapshot_converge agent_template shared_chain \
 			 import_fanout preheat cubecow_client snapdelete pending_delete fs hot_upgrade \
 			 hot_upgrade_orchestrator hot_upgrade_negative guards activation control; do
@@ -522,6 +534,12 @@ else
 			./test/dataplane/run_dataplane_test.sh "${S3_ARGS[@]}"
 		run_suite run_recovery_test.sh \
 			./test/dataplane/run_recovery_test.sh "${S3_ARGS[@]}"
+		# Next to recovery because it is the other half of the same
+		# question: that one keeps the local device across rounds and asks
+		# whether a crash lost acknowledged writes, this one destroys the
+		# device and asks whether S3 alone still describes the data.
+		run_suite run_s3_rebuild_test.sh \
+			./test/dataplane/run_s3_rebuild_test.sh "${S3_ARGS[@]}"
 		run_suite run_snapshot_test.sh \
 			./test/dataplane/run_snapshot_test.sh "${S3_ARGS[@]}"
 		run_suite run_export_test.sh \

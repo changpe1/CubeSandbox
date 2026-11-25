@@ -1172,8 +1172,16 @@ import json, sys
 
 # journal_op_max is here because the journal has no version field: see the note
 # above this function.
-EQUAL = ("super_version", "wal_version", "ckpt_version", "journal_op_max",
-         "num_subsys", "ns_per_subsys", "nqn_prefix")
+#
+# gen_version covers the incarnation record, which shares the first block with
+# the super block. A build that does not know about it rewrites that block
+# without it and so *erases* it on the next checkpoint, after which a disk
+# retired by a rebuild elsewhere no longer looks retired. Absence is a refusal
+# here (see below), which is what makes adopting this build a cold restart
+# rather than a hot one -- deliberately, because the alternative is a silent
+# downgrade of the fence.
+EQUAL = ("super_version", "gen_version", "wal_version", "ckpt_version",
+         "journal_op_max", "num_subsys", "ns_per_subsys", "nqn_prefix")
 
 def load(path, side):
     try:
@@ -1465,6 +1473,68 @@ rcow_owner_is_stale()
 
 	printf "it was left by this node's pid %s, which is not running" "${pid}"
 	return 0
+}
+
+# --------------------------------------------------------------------------
+# The generation (incarnation) check
+#
+# An attach can also be refused because the local device belongs to a *previous*
+# generation of the lvstore -- somebody ran rebuild_from_s3 elsewhere while this
+# node was down, and this disk is no longer the current copy. That refusal must
+# be told apart from the owner marker's, because the responses are opposite:
+#
+#   -EBUSY on a marker left by this node's own dead pid -> forcing is correct
+#   a superseded generation                             -> forcing is *wrong*,
+#                                                          and does not work
+#
+# Without this check rcow_start would see the attach fail, find the marker stale
+# (it names this very node, whose pid died with it), retry with force, fail
+# again, and report "the lvstore could not be attached" -- having hidden the one
+# sentence that explains what to do.
+#
+# Read from the log for the same reason the holder is, and only from the bytes
+# the attempt just appended. The message comes from lvs_incarnation_refuse().
+#
+# Echoes the refusal so the caller can put it in front of the operator.
+# --------------------------------------------------------------------------
+rcow_attach_was_superseded()
+{
+	local since="${1:-0}" line
+
+	line="$(tail -c "+$((since + 1))" "${RCOW_LOG}" 2>/dev/null |
+		grep -o 'belongs to generation [0-9]*, but .* the current one is [0-9]*' |
+		tail -1)"
+
+	if [ -z "${line}" ]; then
+		return 1
+	fi
+
+	printf '%s' "${line}"
+	return 0
+}
+
+# --------------------------------------------------------------------------
+# Which way a generation refusal went, from the line rcow_attach_was_superseded()
+# echoed: "behind" when the bucket has moved past this disk (taken over
+# elsewhere), "ahead" when the disk is past the bucket (the bucket was rolled
+# back, or this is the wrong bucket). Opposite situations with opposite
+# remedies -- rebuilding is right for the first and destroys the newer copy in
+# the second -- so the caller must not give one answer for both.
+# --------------------------------------------------------------------------
+rcow_generation_direction()
+{
+	local line="$1" disk bucket
+
+	disk="$(printf '%s' "${line}" | sed -n 's/^belongs to generation \([0-9]*\),.*/\1/p')"
+	bucket="$(printf '%s' "${line}" | sed -n 's/.* the current one is \([0-9]*\)$/\1/p')"
+
+	if [ -z "${disk}" ] || [ -z "${bucket}" ]; then
+		printf 'unknown'
+	elif [ "${disk}" -lt "${bucket}" ]; then
+		printf 'behind'
+	else
+		printf 'ahead'
+	fi
 }
 
 # --------------------------------------------------------------------------

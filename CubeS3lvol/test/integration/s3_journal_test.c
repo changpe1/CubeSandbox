@@ -741,6 +741,83 @@ test_journal_wrap(const char *base_path)
 	check_true("appending after the replay lands in the reused block",
 		   rc == 0, detail);
 
+	/* ---- (f) formatting the journal again forgets every old block ---- */
+	/* All four blocks hold records with valid CRCs now. A re-create that
+	 * cleared only block 0 would be fine until the new journal filled it;
+	 * from then on replay would walk into block 1 and apply the previous
+	 * journal's records as if they were live -- which is what a rebuild
+	 * onto the device that used to hold the lvstore runs into. */
+	s3_chunk_map_set_journal(map, NULL);
+	s3_chunk_map_destroy(map);
+	map = NULL;
+	s3_journal_destroy(journal);
+	journal = NULL;
+	{
+		struct jcreate_ctx jctx = {0};
+
+		s3_journal_create(dev, journal_create_cb, &jctx);
+		if (!poll_until(&jctx.done)) {
+			goto out_dev;
+		}
+		check("re-creating the journal over the old one", jctx.status, 0);
+		if (jctx.status != 0) {
+			goto out_dev;
+		}
+		journal = jctx.journal;
+	}
+	rc = s3_chunk_map_create(WRAP_CHUNKS, 4096, WRAP_CHUNK_SIZE, &map);
+	check("a chunk map for the re-created journal", rc, 0);
+	if (rc != 0) {
+		goto out_journal;
+	}
+	s3_chunk_map_set_journal(map, journal);
+	/* One block plus one record, so block 0 is full and replay has to go
+	 * on to block 1 -- which is where the old records would be. Chunk
+	 * indexes are chosen apart from the old ones' uuids by gen 7. */
+	for (k = 0; k <= WRAP_PER_BLOCK; k++) {
+		make_uuid(&uuid, k, 7);
+		rc = sync_insert(map, k, &uuid, WRAP_CHUNK_SIZE, NULL);
+		if (rc != 0) {
+			break;
+		}
+	}
+	check("writing one block and one record into the new journal", rc, 0);
+	s3_chunk_map_set_journal(map, NULL);
+	s3_chunk_map_destroy(map);
+	map = NULL;
+	s3_journal_destroy(journal);
+	journal = NULL;
+
+	rc = s3_journal_open(dev, &journal);
+	check("reopening the re-created journal", rc, 0);
+	if (rc != 0) {
+		goto out_dev;
+	}
+	rc = s3_chunk_map_create(WRAP_CHUNKS, 4096, WRAP_CHUNK_SIZE, &map);
+	if (rc != 0) {
+		goto out_journal;
+	}
+	{
+		struct replay_ctx rctx = { .map = map };
+
+		rc = sync_replay(journal, 0, &rctx);
+		check("replaying the re-created journal", rc, 0);
+	}
+	snprintf(detail, sizeof(detail), "allocated=%" PRIu64 ", expected %"
+		 PRIu64, s3_chunk_map_get_allocated(map), WRAP_PER_BLOCK + 1);
+	check_true("only the new journal's records came back",
+		   s3_chunk_map_get_allocated(map) == WRAP_PER_BLOCK + 1,
+		   detail);
+	rc = s3_chunk_map_lookup(map, WRAP_CHUNK_Y, &got, NULL);
+	snprintf(detail, sizeof(detail), "chunk %" PRIu64 ", rc=%d",
+		 (uint64_t)WRAP_CHUNK_Y, rc);
+	check_true("a chunk only the old journal recorded is not resurrected",
+		   rc != 0, detail);
+	snprintf(detail, sizeof(detail), "next LSN after replay %" PRIu64,
+		 s3_journal_get_last_lsn(journal));
+	check_true("and the LSN continues from the new journal, not the old one",
+		   s3_journal_get_last_lsn(journal) == WRAP_PER_BLOCK + 1, detail);
+
 out_map:
 	if (map) {
 		s3_chunk_map_set_journal(map, NULL);

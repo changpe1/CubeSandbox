@@ -464,3 +464,128 @@ s3_checkpoint_load(struct s3_client *client, const char *lvs_name,
 	}
 }
 
+/* ==========================================================================
+ * probe -- the header on its own
+ * ========================================================================== */
+
+struct ckpt_probe_ctx {
+	struct s3_client        *client;
+	char                     key[CKPT_KEY_MAX];
+	struct s3_ckpt_header    hdr;
+	s3_checkpoint_probe_cb   cb;
+	void                    *cb_arg;
+};
+
+static void
+ckpt_probe_finish(struct ckpt_probe_ctx *ctx, const struct s3_ckpt_info *info,
+		  int status)
+{
+	s3_checkpoint_probe_cb cb = ctx->cb;
+	void *cb_arg = ctx->cb_arg;
+
+	free(ctx);
+	cb(cb_arg, info, status);
+}
+
+static void
+ckpt_probe_got(void *cb_arg, uint64_t bytes_read, int status)
+{
+	struct ckpt_probe_ctx *ctx = cb_arg;
+	const struct s3_ckpt_header *hdr = &ctx->hdr;
+	struct s3_ckpt_info info;
+
+	if (status != 0) {
+		if (status == -ENOENT) {
+			SPDK_ERRLOG("No checkpoint at '%s'. A rebuild has no "
+				    "other source for the chunk size and the "
+				    "lvstore UUID, so it cannot continue\n",
+				    ctx->key);
+		} else {
+			SPDK_ERRLOG("Failed to read the checkpoint header of "
+				    "'%s': %d\n", ctx->key, status);
+		}
+		ckpt_probe_finish(ctx, NULL, status);
+		return;
+	}
+	if (bytes_read < sizeof(*hdr)) {
+		SPDK_ERRLOG("Checkpoint '%s' is only %" PRIu64 " bytes, too "
+			    "short for a header\n", ctx->key, bytes_read);
+		ckpt_probe_finish(ctx, NULL, -EILSEQ);
+		return;
+	}
+	if (hdr->magic != S3_CKPT_MAGIC) {
+		SPDK_ERRLOG("Checkpoint '%s' has a bad magic\n", ctx->key);
+		ckpt_probe_finish(ctx, NULL, -EILSEQ);
+		return;
+	}
+	if (hdr->version != S3_CKPT_VERSION) {
+		SPDK_ERRLOG("Checkpoint '%s' is version %u, this build "
+			    "understands %d\n", ctx->key, hdr->version,
+			    S3_CKPT_VERSION);
+		ckpt_probe_finish(ctx, NULL, -EPROTO);
+		return;
+	}
+	if (ckpt_header_crc(hdr) != hdr->crc) {
+		SPDK_ERRLOG("Checkpoint '%s' header CRC mismatch\n", ctx->key);
+		ckpt_probe_finish(ctx, NULL, -EILSEQ);
+		return;
+	}
+	/* Without this the rebuild would format a device with chunk_size 0 and
+	 * fail much later, in chunk map arithmetic. */
+	if (hdr->chunk_size == 0) {
+		SPDK_ERRLOG("Checkpoint '%s' records a zero chunk size\n",
+			    ctx->key);
+		ckpt_probe_finish(ctx, NULL, -EILSEQ);
+		return;
+	}
+
+	memset(&info, 0, sizeof(info));
+	info.chunk_size     = hdr->chunk_size;
+	spdk_uuid_copy(&info.lvs_uuid, &hdr->lvs_uuid);
+	info.checkpoint_lsn = hdr->checkpoint_lsn;
+	info.gen            = hdr->gen;
+	info.num_entries    = hdr->num_entries;
+
+	ckpt_probe_finish(ctx, &info, 0);
+}
+
+void
+s3_checkpoint_probe(struct s3_client *client, const char *lvs_name,
+		    s3_checkpoint_probe_cb cb_fn, void *cb_arg)
+{
+	struct ckpt_probe_ctx *ctx;
+	int rc;
+
+	assert(cb_fn != NULL);
+
+	if (!client || !lvs_name) {
+		cb_fn(cb_arg, NULL, -EINVAL);
+		return;
+	}
+
+	ctx = calloc(1, sizeof(*ctx));
+	if (!ctx) {
+		cb_fn(cb_arg, NULL, -ENOMEM);
+		return;
+	}
+	ctx->client = client;
+	ctx->cb     = cb_fn;
+	ctx->cb_arg = cb_arg;
+
+	rc = snprintf(ctx->key, sizeof(ctx->key), CKPT_KEY_FMT, lvs_name);
+	if (rc < 0 || (size_t)rc >= sizeof(ctx->key)) {
+		free(ctx);
+		cb_fn(cb_arg, NULL, -ENAMETOOLONG);
+		return;
+	}
+
+	rc = s3_get_range(ctx->client, ctx->key, 0, sizeof(ctx->hdr), &ctx->hdr,
+			  ckpt_probe_got, ctx);
+	if (rc != 0) {
+		SPDK_ERRLOG("Failed to submit the checkpoint header read for "
+			    "'%s': %d\n", ctx->key, rc);
+		free(ctx);
+		cb_fn(cb_arg, NULL, rc);
+	}
+}
+

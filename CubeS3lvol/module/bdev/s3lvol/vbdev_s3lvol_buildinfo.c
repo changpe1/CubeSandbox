@@ -49,14 +49,16 @@ s3lvol_build_info_json(char *buf, size_t len)
 	n = snprintf(buf, len,
 		     "{\"s3lvol_version\":\"%s\",\"git_commit\":\"%s\","
 		     "\"spdk_version\":\"%s\",\"rpc_api_version\":%d,"
-		     "\"super_version\":%d,\"wal_version\":%d,"
+		     "\"super_version\":%d,\"gen_version\":%d,"
+		     "\"wal_version\":%d,"
 		     "\"ckpt_version\":%d,\"journal_op_max\":%d,"
 		     "\"export_version_min\":%d,\"export_version_max\":%d,"
 		     "\"num_subsys\":%d,\"ns_per_subsys\":%d,"
 		     "\"nqn_prefix\":\"%s\"}",
 		     S3LVOL_VERSION, S3LVOL_GIT_COMMIT, S3LVOL_SPDK_VERSION,
 		     S3LVOL_RPC_API_VERSION,
-		     S3_SUPER_VERSION, S3_WAL_SUPER_VERSION, S3_CKPT_VERSION,
+		     S3_SUPER_VERSION, S3_GEN_VERSION,
+		     S3_WAL_SUPER_VERSION, S3_CKPT_VERSION,
 		     S3_JOURNAL_OP_MAX,
 		     S3_EXPORT_VERSION_MIN, S3_EXPORT_VERSION,
 		     RCOW_NUM_SUBSYS, RCOW_NS_PER_SUBSYS, RCOW_NQN_PREFIX);

@@ -73,7 +73,8 @@ MODULE_DIR   = ../../module/bdev/s3lvol
 APPS = s3_client_test s3_spawner_test s3_thread_bounce_test s3_bs_dev_test \
        s3_journal_test s3_wal_test s3_cache_test s3_flush_test s3_export_test \
        s3_statefile_test s3_local_dev_test s3_checkpoint_test s3_export_swap_test \
-       s3_export_read_test s3_preheat_test s3_copy_xml_test \
+       s3_export_read_test s3_preheat_test s3_copy_xml_test s3_list_xml_test \
+       s3_jship_test \
        s3_pending_persist_test s3_active_nsid_test s3_writeback_test \
        s3_dynamic_json_test s3_bstore_test s3_registry_persist_test \
        s3_owner_test s3_nvmf_state_test
@@ -181,6 +182,10 @@ s3_export_read_test: s3_export_read_test.c $(S3BSDEV_DIR)/libs3bsdev.a
 # CopyObject XML delimiter / truncation. Header-only, no S3, no SPDK.
 s3_copy_xml_test: s3_copy_xml_test.c $(S3BSDEV_DIR)/s3_copy_xml.h
 	$(CC) $(COMMON_CFLAGS) -I$(S3BSDEV_DIR) s3_copy_xml_test.c -o $@
+
+# ListObjectsV2 parsing / query encoding. Header-only, no S3, no SPDK.
+s3_list_xml_test: s3_list_xml_test.c $(S3BSDEV_DIR)/s3_list_xml.h
+	$(CC) $(COMMON_CFLAGS) -I$(S3BSDEV_DIR) s3_list_xml_test.c -o $@
 
 # Pending-delete registry PUT coalescing. Header-only, no S3, no SPDK.
 s3_pending_persist_test: s3_pending_persist_test.c $(MODULE_DIR)/pending_persist_ctl.h
@@ -379,11 +384,24 @@ s3_checkpoint_test: s3_checkpoint_test.c $(S3BSDEV_DIR)/libs3bsdev.a
 	    $(EXPORT_DPDK_ARGS) \
 	    $(SYS_LIBS) $(TEST_SYS_LIBS) -o $@
 
+# Journal shipping. Same link as the checkpoint test and for the same reason:
+# the S3 client is stubbed by the test (an in-memory bucket), so no credentials
+# and no CRT are involved, but s3_jship.o pulls in the chunk map and with it the
+# bdev / thread / env libraries that only have to resolve, not run.
+s3_jship_test: s3_jship_test.c $(S3BSDEV_DIR)/libs3bsdev.a
+	$(CC) $(COMMON_CFLAGS) s3_jship_test.c \
+	    $(S3BSDEV_DIR)/libs3bsdev.a \
+	    $(AWS_LIBS) \
+	    -Wl,--start-group $(EXPORT_SPDK_LIBS) -Wl,--end-group \
+	    $(EXPORT_DPDK_ARGS) \
+	    $(SYS_LIBS) $(TEST_SYS_LIBS) -o $@
+
 # Run only the tests that need no S3 credentials
 check: s3_spawner_test s3_thread_bounce_test s3_journal_test s3_wal_test s3_cache_test \
        s3_flush_test s3_export_test s3_statefile_test s3_local_dev_test \
        s3_checkpoint_test s3_export_swap_test s3_export_read_test s3_preheat_test \
-       s3_copy_xml_test s3_pending_persist_test s3_active_nsid_test \
+       s3_copy_xml_test s3_list_xml_test s3_jship_test \
+       s3_pending_persist_test s3_active_nsid_test \
        s3_writeback_test s3_dynamic_json_test s3_bstore_test \
        s3_registry_persist_test s3_owner_test s3_nvmf_state_test
 	./s3_spawner_test
@@ -400,6 +418,8 @@ check: s3_spawner_test s3_thread_bounce_test s3_journal_test s3_wal_test s3_cach
 	./s3_export_read_test
 	./s3_preheat_test
 	./s3_copy_xml_test
+	./s3_list_xml_test
+	./s3_jship_test
 	./s3_pending_persist_test
 	./s3_active_nsid_test
 	./s3_writeback_test

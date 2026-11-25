@@ -534,6 +534,32 @@ struct rpc_attach_lvstore {
 	 * of this process, not a property of the lvstore, so an attach may
 	 * legitimately run with a different one from the create. */
 	uint32_t checkpoint_interval_sec;
+
+	/* Format wal_bdev and rebuild the chunk map from S3. Only for a local
+	 * device that does not hold this lvstore -- a replacement node. */
+	bool     rebuild_from_s3;
+	/* Mandatory with rebuild_from_s3, ignored otherwise: an ordinary attach
+	 * reads the capacity back from the local super block, and a rebuild has
+	 * no super block to read. */
+	uint64_t capacity_gib;
+	/* Region sizes for the device a rebuild formats. Unlike the capacity
+	 * these are properties of the *disk*, not of the lvstore, so the
+	 * replacement is free to use different ones -- and has to, if it is a
+	 * different size. 0 takes the same built-in defaults as create. */
+	uint32_t journal_size_mb;
+	uint32_t wal_size_mb;
+
+	/* Attach a device whose generation has been superseded, and make it the
+	 * current one. The way back from a rebuild_from_s3 that should not have
+	 * happened; it discards everything written since that takeover, which is
+	 * why it is its own parameter and not part of force. */
+	bool     adopt_incarnation;
+
+	/* Let a rebuild abandon this node's unflushed write-back records. A
+	 * rebuild refuses to start while they exist, because nothing else holds
+	 * a copy and nothing further down the chain rejects them. Its own
+	 * parameter rather than part of force, for the same reason as above. */
+	bool     discard_writeback;
 };
 
 static void
@@ -554,6 +580,12 @@ static const struct spdk_json_object_decoder rpc_attach_lvstore_decoders[] = {
 	{"checkpoint_interval_sec", offsetof(struct rpc_attach_lvstore, checkpoint_interval_sec), spdk_json_decode_uint32, true},
 	{"cache_hot_bufs", offsetof(struct rpc_attach_lvstore, cache_hot_bufs), spdk_json_decode_uint32, true},
 	{"writeback_size_mb", offsetof(struct rpc_attach_lvstore, writeback_size_mb), spdk_json_decode_uint32, true},
+	{"rebuild_from_s3", offsetof(struct rpc_attach_lvstore, rebuild_from_s3), spdk_json_decode_bool, true},
+	{"capacity_gib", offsetof(struct rpc_attach_lvstore, capacity_gib), spdk_json_decode_uint64, true},
+	{"journal_size_mb", offsetof(struct rpc_attach_lvstore, journal_size_mb), spdk_json_decode_uint32, true},
+	{"wal_size_mb", offsetof(struct rpc_attach_lvstore, wal_size_mb), spdk_json_decode_uint32, true},
+	{"adopt_incarnation", offsetof(struct rpc_attach_lvstore, adopt_incarnation), spdk_json_decode_bool, true},
+	{"discard_writeback", offsetof(struct rpc_attach_lvstore, discard_writeback), spdk_json_decode_bool, true},
 };
 
 static void
@@ -635,6 +667,8 @@ rpc_rcow_attach_lvstore(struct spdk_jsonrpc_request *request,
 	};
 	struct s3_lvs_opts opts = {0};
 	const struct s3_target *tgt;
+	const char *problem;
+	char errbuf[128];
 	int rc;
 
 	if (spdk_json_decode_object(params, rpc_attach_lvstore_decoders,
@@ -659,6 +693,59 @@ rpc_rcow_attach_lvstore(struct spdk_jsonrpc_request *request,
 		goto cleanup;
 	}
 
+	/* Only a rebuild takes a capacity, and it needs one. Rejecting the
+	 * combination rather than ignoring it: a capacity_gib passed to an
+	 * ordinary attach reads like it would resize the lvstore, and silently
+	 * dropping it would make that reading look confirmed. */
+	if ((req.capacity_gib != 0 || req.journal_size_mb != 0 ||
+	     req.wal_size_mb != 0) && !req.rebuild_from_s3) {
+		spdk_jsonrpc_send_error_response(request,
+			SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+			"capacity_gib, journal_size_mb and wal_size_mb only "
+			"apply with rebuild_from_s3: an ordinary attach takes "
+			"the layout from the local super block and cannot "
+			"change it");
+		goto cleanup;
+	}
+	/* Same reasoning for discard_writeback, which is checked separately
+	 * because it is refused for a different reason: not "an attach cannot do
+	 * this" but "an attach does the opposite" -- it replays the ring instead
+	 * of discarding it. An operator who passes it to an ordinary attach is
+	 * expecting data to be thrown away, and it would not be. */
+	if (req.discard_writeback && !req.rebuild_from_s3) {
+		spdk_jsonrpc_send_error_response(request,
+			SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+			"discard_writeback only applies with rebuild_from_s3: "
+			"an ordinary attach keeps the local device and replays "
+			"the shared write-back ring into the lvstore the records "
+			"belong to, rather than discarding it");
+		goto cleanup;
+	}
+	if (req.rebuild_from_s3 && req.adopt_incarnation) {
+		spdk_jsonrpc_send_error_response(request,
+			SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+			"rebuild_from_s3 and adopt_incarnation are "
+			"alternatives, not a pair");
+		goto cleanup;
+	}
+	if (req.rebuild_from_s3) {
+		if (req.capacity_gib == 0) {
+			spdk_jsonrpc_send_error_response(request,
+				SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+				"rebuild_from_s3 needs capacity_gib: no object "
+				"in the bucket records the capacity. Pass at "
+				"least the value the lvstore was created with");
+			goto cleanup;
+		}
+		problem = rcow_gib_problem("capacity_gib", req.capacity_gib,
+					   errbuf, sizeof(errbuf));
+		if (problem) {
+			spdk_jsonrpc_send_error_response(request,
+				SPDK_JSONRPC_ERROR_INVALID_PARAMS, problem);
+			goto cleanup;
+		}
+	}
+
 	tgt = rcow_namespace_to_target(req.ns_name);
 	if (!tgt) {
 		spdk_jsonrpc_send_error_response_fmt(request, -ENOENT,
@@ -677,6 +764,12 @@ rpc_rcow_attach_lvstore(struct spdk_jsonrpc_request *request,
 	opts.cache_hot_bufs  = req.cache_hot_bufs;
 	opts.writeback_size_mb = req.writeback_size_mb;
 	opts.checkpoint_interval_sec = req.checkpoint_interval_sec;
+	opts.rebuild_from_s3  = req.rebuild_from_s3;
+	opts.capacity_bytes   = RCOW_GIB_TO_BYTES(req.capacity_gib);
+	opts.journal_size_mb  = req.journal_size_mb;
+	opts.wal_size_mb      = req.wal_size_mb;
+	opts.adopt_incarnation = req.adopt_incarnation;
+	opts.discard_writeback = req.discard_writeback;
 
 	rc = s3lvol_lvstore_attach(&opts, rpc_attach_lvstore_cb, request);
 	if (rc != 0) {
@@ -2013,6 +2106,36 @@ rpc_rcow_get_lvstores(struct spdk_jsonrpc_request *request,
 					     stats.journal_used_bytes);
 		spdk_json_write_named_uint64(w, "journal_capacity",
 					     stats.journal_capacity_bytes);
+
+		/* Journal shipping. jship_lag is the one to watch: how many
+		 * chunk map records exist locally that S3 does not have, i.e.
+		 * what a recovery from S3 alone would be missing. */
+		spdk_json_write_named_bool(w, "jship_attached",
+					   stats.jship_attached);
+		if (stats.jship_attached) {
+			spdk_json_write_named_uint64(w, "jship_s3_lsn",
+						     stats.jship_s3_lsn);
+			spdk_json_write_named_uint64(w, "jship_lag",
+						     stats.jship_lag_lsn);
+			spdk_json_write_named_uint64(w, "jship_segments_live",
+						     stats.jship_segments_live);
+			spdk_json_write_named_uint64(w, "jship_segments_uploaded",
+						     stats.jship_segments_uploaded);
+			spdk_json_write_named_uint64(w, "jship_segments_deleted",
+						     stats.jship_segments_deleted);
+			spdk_json_write_named_uint64(w, "jship_upload_failures",
+						     stats.jship_upload_failures);
+			spdk_json_write_named_uint64(w, "jship_records_uploaded",
+						     stats.jship_records_uploaded);
+			spdk_json_write_named_uint64(w, "jship_records_pending",
+						     stats.jship_records_pending);
+			spdk_json_write_named_uint64(w, "jship_retires_pending",
+						     stats.jship_retires_pending);
+			spdk_json_write_named_uint64(w, "jship_retires_released",
+						     stats.jship_retires_released);
+			spdk_json_write_named_uint64(w, "jship_retires_dropped",
+						     stats.jship_retires_dropped);
+		}
 
 		/* Why chunks were flushed. Mostly "full" is healthy; a steady
 		 * stream of "forced" says the overlay cap cannot keep up. */

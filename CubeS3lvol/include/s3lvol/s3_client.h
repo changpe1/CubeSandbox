@@ -229,4 +229,35 @@ int s3_copy_object(struct s3_client *client,
 		   const char *dst_key,
 		   s3_op_cb cb, void *cb_arg);
 
+/**
+ * One page of a listing.
+ *
+ * \param keys        the keys on this page, in the lexicographic order S3
+ *                    returns them. Valid only for the duration of the callback.
+ * \param next_token  continuation token for the next page, or NULL when this is
+ *                    the last one. Also only valid during the callback.
+ */
+typedef void (*s3_list_cb)(void *cb_arg, const char *const *keys,
+			   uint32_t n_keys, const char *next_token, int status);
+
+/**
+ * List the keys under \c prefix (ListObjectsV2), one page per call.
+ *
+ * Object names in this design are mostly uuid-derived and cannot be
+ * enumerated any other way; this exists for the metadata objects whose names
+ * carry information -- the journal segments, named by the LSN range they cover.
+ *
+ * \param continuation_token  NULL for the first page, then the next_token the
+ *                            previous page handed back.
+ * \param max_keys            page size; 0 selects S3's default (1000).
+ *
+ * Pagination is the caller's job: a listing is not a snapshot, so whether to
+ * keep going after objects changed underneath is a policy question, and the
+ * caller is the one that knows. S3 lists are strongly consistent, which is what
+ * makes "everything written before the first page was requested shows up" hold.
+ */
+int s3_list(struct s3_client *client, const char *prefix,
+	    const char *continuation_token, uint32_t max_keys,
+	    s3_list_cb cb, void *cb_arg);
+
 #endif /* S3LVOL_CLIENT_H */

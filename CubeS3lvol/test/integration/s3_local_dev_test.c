@@ -20,6 +20,13 @@
  *   it would fail days later as a replay that mistook someone else's mappings
  *   for this lvstore's.
  *
+ *   A second section covers the incarnation record, which shares that first
+ *   4 KiB block. What it proves is not read-back but *survival*: the block is
+ *   rewritten on every checkpoint, and an implementation that assembles it from
+ *   a zeroed buffer erases the record without anything noticing -- a disk that
+ *   lost its generation is indistinguishable from one that never had it, and so
+ *   is adopted rather than refused.
+ *
  *   === How the corruption is planted ===
  *
  *   The super block is the first 4 KiB of the backing file. The test reads it
@@ -36,6 +43,7 @@
 #include "spdk/stdinc.h"
 #include "spdk/accel.h"
 #include "spdk/bdev.h"
+#include "spdk/bdev_module.h"
 #include "spdk/crc32.h"
 #include "spdk/env.h"
 #include "spdk/log.h"
@@ -261,9 +269,8 @@ rewrite_super(const char *aio_path, const struct s3_super_block *sb)
 }
 
 static int
-read_super(const char *aio_path, struct s3_super_block *sb)
+read_block0(const char *aio_path, uint8_t *buf)
 {
-	uint8_t buf[S3_SUPER_SIZE];
 	int fd;
 	ssize_t n;
 
@@ -273,11 +280,55 @@ read_super(const char *aio_path, struct s3_super_block *sb)
 	}
 	n = pread(fd, buf, S3_SUPER_SIZE, 0);
 	close(fd);
+	return n == (ssize_t)S3_SUPER_SIZE ? 0 : -EIO;
+}
+
+/* Write the first block back verbatim. Unlike rewrite_super() this preserves
+ * everything outside struct s3_super_block, which is the whole point when the
+ * bytes under test are the incarnation record sharing that block. */
+static int
+write_block0(const char *aio_path, const uint8_t *buf)
+{
+	int fd;
+	ssize_t n;
+
+	fd = open(aio_path, O_RDWR);
+	if (fd < 0) {
+		return -errno;
+	}
+	n = pwrite(fd, buf, S3_SUPER_SIZE, 0);
 	if (n != (ssize_t)S3_SUPER_SIZE) {
+		close(fd);
 		return -EIO;
+	}
+	if (fsync(fd) != 0) {
+		close(fd);
+		return -errno;
+	}
+	close(fd);
+	return 0;
+}
+
+static int
+read_super(const char *aio_path, struct s3_super_block *sb)
+{
+	uint8_t buf[S3_SUPER_SIZE];
+	int rc;
+
+	rc = read_block0(aio_path, buf);
+	if (rc != 0) {
+		return rc;
 	}
 	memcpy(sb, buf, sizeof(*sb));
 	return 0;
+}
+
+static void
+bdev_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *ctx)
+{
+	(void)type;
+	(void)bdev;
+	(void)ctx;
 }
 
 /* Open the device and report the status. On success the dev is closed again
@@ -293,6 +344,66 @@ try_open(const char *wal_name)
 	}
 	if (ctx.status == 0 && ctx.dev) {
 		s3_local_dev_close(ctx.dev);
+	}
+	return ctx.status;
+}
+
+/* Open and hand the dev back, for the cases that go on to use it. */
+static struct s3_local_dev *
+open_dev(const char *wal_name)
+{
+	struct open_ctx ctx = {0};
+
+	s3_local_dev_open(wal_name, NULL, local_dev_open_cb, &ctx);
+	if (!poll_until(&ctx.done) || ctx.status != 0) {
+		return NULL;
+	}
+	return ctx.dev;
+}
+
+/* ==========================================================================
+ * The incarnation record
+ *
+ * It lives in the tail of the same 4 KiB block as the super block, so the
+ * interesting property is not that it can be written and read -- it is that it
+ * *survives the next write of that block*. Every checkpoint rewrites the super
+ * block, and the straightforward implementation (zeroed buffer, super block
+ * memcpy'd in) silently erases everything else in the block. A disk that loses
+ * its generation that way is not refused anywhere: it looks like a disk that
+ * never had one, and is adopted. So the checkpoint round below is the point of
+ * this section.
+ * ========================================================================== */
+
+static uint64_t
+get_incarnation(struct s3_local_dev *dev, struct spdk_uuid *out_uuid, int *out_rc)
+{
+	uint64_t gen = 0;
+
+	*out_rc = s3_local_dev_get_incarnation(dev, out_uuid, &gen);
+	return gen;
+}
+
+static int
+set_incarnation(struct s3_local_dev *dev, const struct spdk_uuid *uuid,
+		uint64_t gen)
+{
+	struct async_ctx ctx = {0};
+
+	s3_local_dev_set_incarnation(dev, uuid, gen, async_int_cb, &ctx);
+	if (!poll_until(&ctx.done)) {
+		return -ETIMEDOUT;
+	}
+	return ctx.status;
+}
+
+static int
+update_checkpoint(struct s3_local_dev *dev, uint64_t gen, uint64_t lsn)
+{
+	struct async_ctx ctx = {0};
+
+	s3_local_dev_update_checkpoint(dev, gen, lsn, async_int_cb, &ctx);
+	if (!poll_until(&ctx.done)) {
+		return -ETIMEDOUT;
 	}
 	return ctx.status;
 }
@@ -452,6 +563,186 @@ main(int argc, char **argv)
 		if (rc == 0) {
 			check_int("and it reopens cleanly again",
 				  try_open(AIO_BDEV_NAME), 0);
+		}
+	}
+
+	/* ---------- [4] the incarnation record ---------- */
+	printf("\n[4] the incarnation record in the super block's block\n");
+	{
+		struct spdk_uuid lvs_uuid, got_uuid;
+		struct s3_local_dev *dev;
+		struct s3_super_block sb;
+		uint8_t block[S3_SUPER_SIZE];
+		uint64_t gen;
+		int grc;
+
+		spdk_uuid_generate(&lvs_uuid);
+
+		dev = open_dev(AIO_BDEV_NAME);
+		check_int("open the formatted device", dev ? 0 : -EIO, 0);
+		if (!dev) {
+			goto out_bdev;
+		}
+
+		/* rewrite_super() above zeroed everything past the super block,
+		 * which is exactly what a disk formatted by an older build looks
+		 * like: present, valid, and claiming no generation. */
+		(void)get_incarnation(dev, NULL, &grc);
+		check_int("a disk with no record reports -ENOENT", grc, -ENOENT);
+
+		check_int("record generation 7", set_incarnation(dev, &lvs_uuid, 7), 0);
+		gen = get_incarnation(dev, &got_uuid, &grc);
+		check_int("it reads back", grc, 0);
+		check_int("with the value written", (int)gen, 7);
+		check_int("and the lvstore uuid written",
+			  spdk_uuid_compare(&got_uuid, &lvs_uuid), 0);
+
+		/* The regression this section exists for: a checkpoint rewrites
+		 * the first block, and the record must still be there
+		 * afterwards. */
+		check_int("a checkpoint update succeeds",
+			  update_checkpoint(dev, 3, 99), 0);
+		gen = get_incarnation(dev, NULL, &grc);
+		check_int("the record survived the checkpoint write", grc, 0);
+		check_int("with its value intact", (int)gen, 7);
+
+		/* 0 is how every caller spells "none", so it cannot be stored. */
+		check_int("generation 0 is refused",
+			  set_incarnation(dev, &lvs_uuid, 0), -EINVAL);
+
+		s3_local_dev_close(dev);
+
+		/* And it survives a close/reopen, i.e. it really is on the disk
+		 * rather than in the dev. */
+		dev = open_dev(AIO_BDEV_NAME);
+		check_int("reopen the device", dev ? 0 : -EIO, 0);
+		if (!dev) {
+			goto out_bdev;
+		}
+		gen = get_incarnation(dev, NULL, &grc);
+		check_int("the record survived close/reopen", grc, 0);
+		check_int("with its value intact", (int)gen, 7);
+		s3_local_dev_close(dev);
+
+		rc = read_super(aio_path, &sb);
+		check_int("read the super block back", rc, 0);
+		if (rc == 0) {
+			check_int("and the checkpoint it was written with is there",
+				  (int)sb.checkpoint_lsn, 99);
+		}
+
+		/* A corrupt record is refused, not read as "no generation":
+		 * "none" gets S3's value stamped and is let through, which would
+		 * let a superseded disk in on the strength of its own damage.
+		 * The super block stays openable, because the two carry separate
+		 * CRCs. */
+		rc = read_block0(aio_path, block);
+		check_int("read the whole first block", rc, 0);
+		if (rc == 0) {
+			block[S3_GEN_OFFSET + offsetof(struct s3_lvs_generation,
+						       incarnation)] ^= 0xFF;
+			rc = write_block0(aio_path, block);
+			check_int("plant a corrupt record", rc, 0);
+		}
+		if (rc == 0) {
+			dev = open_dev(AIO_BDEV_NAME);
+			check_int("the device still opens", dev ? 0 : -EIO, 0);
+			if (dev) {
+				(void)get_incarnation(dev, NULL, &grc);
+				check_int("a corrupt record reports -EILSEQ",
+					  grc, -EILSEQ);
+				s3_local_dev_close(dev);
+			}
+		}
+
+		/* Same for a record whose CRC is right but which holds 0, a
+		 * value set_incarnation() never writes. */
+		rc = read_block0(aio_path, block);
+		if (rc == 0) {
+			struct s3_lvs_generation *g =
+				(struct s3_lvs_generation *)(block + S3_GEN_OFFSET);
+
+			memset(g, 0, sizeof(*g));
+			g->magic   = S3_GEN_MAGIC;
+			g->version = S3_GEN_VERSION;
+			g->crc = spdk_crc32c_update(g, sizeof(*g), ~0u);
+			rc = write_block0(aio_path, block);
+			check_int("plant a record holding generation 0", rc, 0);
+		}
+		if (rc == 0) {
+			dev = open_dev(AIO_BDEV_NAME);
+			check_int("the device still opens", dev ? 0 : -EIO, 0);
+			if (dev) {
+				(void)get_incarnation(dev, NULL, &grc);
+				check_int("a record holding 0 reports -EILSEQ",
+					  grc, -EILSEQ);
+				s3_local_dev_close(dev);
+			}
+		}
+
+		/* An unrecognised version is "none", so a disk that visited a
+		 * newer build can be re-stamped rather than being stuck. */
+		rc = read_block0(aio_path, block);
+		if (rc == 0) {
+			struct s3_lvs_generation *g =
+				(struct s3_lvs_generation *)(block + S3_GEN_OFFSET);
+
+			memset(g, 0, sizeof(*g));
+			g->magic       = S3_GEN_MAGIC;
+			g->version     = S3_GEN_VERSION + 1;
+			g->incarnation = 7;
+			/* CRC left wrong on purpose would test the previous case
+			 * again; this one has to fail on the version, so compute
+			 * it the way the module does. */
+			g->crc = spdk_crc32c_update(g, sizeof(*g), ~0u);
+			rc = write_block0(aio_path, block);
+			check_int("plant a newer record version", rc, 0);
+		}
+		if (rc == 0) {
+			dev = open_dev(AIO_BDEV_NAME);
+			check_int("the device still opens", dev ? 0 : -EIO, 0);
+			if (dev) {
+				(void)get_incarnation(dev, NULL, &grc);
+				check_int("an unknown version reports -ENOENT",
+					  grc, -ENOENT);
+				s3_local_dev_close(dev);
+				/* format_check must reject a bdev claimed for
+				 * exclusive write by another SPDK module. */
+				{
+					static struct spdk_bdev_module claim_mod = {
+						.name = "test_claim",
+					};
+					struct spdk_bdev_desc *cdesc = NULL;
+					struct s3_local_dev_format_opts fopts = {
+						.wal_bdev_name  = AIO_BDEV_NAME,
+						.lvs_name       = "check_lvs",
+						.capacity_bytes = 64ULL << 30,
+						.chunk_size     = 1U << 20,
+						.journal_size   = 4ULL << 20,
+						.wal_size       = 8ULL << 20,
+					};
+
+					rc = spdk_bdev_open_ext(AIO_BDEV_NAME, true,
+								bdev_event_cb, NULL,
+								&cdesc);
+					check_int("open bdev to plant claim", rc, 0);
+					if (rc == 0) {
+						rc = spdk_bdev_module_claim_bdev(
+							spdk_bdev_desc_get_bdev(cdesc),
+							cdesc, &claim_mod);
+						check_int("claim bdev exclusively", rc, 0);
+						check_int("format_check refuses claimed bdev",
+							  s3_local_dev_format_check(&fopts),
+							  -EPERM);
+						spdk_bdev_module_release_bdev(
+							spdk_bdev_desc_get_bdev(cdesc));
+						spdk_bdev_close(cdesc);
+					}
+					check_int("format_check passes once released",
+						  s3_local_dev_format_check(&fopts),
+						  0);
+				}
+			}
 		}
 	}
 

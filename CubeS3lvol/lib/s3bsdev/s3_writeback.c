@@ -1253,7 +1253,7 @@ s3_writeback_bind_instance(struct s3_writeback *writeback,
 
 static int
 writeback_unlink(const char *lvstore_name, const uint8_t *instance_id,
-		 bool require_empty)
+		 bool require_empty, bool dry_run)
 {
 	struct s3_wb_header *header = MAP_FAILED;
 	struct stat st, path_st;
@@ -1314,6 +1314,11 @@ writeback_unlink(const char *lvstore_name, const uint8_t *instance_id,
 		rc = -ENOTEMPTY;
 		goto out;
 	}
+	if (dry_run) {
+		/* Everything the real unlink would refuse for has been
+		 * checked; the rest is the unlink itself. */
+		goto out;
+	}
 	/* The name must still refer to the inode we locked. Without this check,
 	 * another cleanup could unlink it and a concurrent creator could install
 	 * a new same-name ring before this unlinkat(). */
@@ -1345,7 +1350,7 @@ out:
 int
 s3_writeback_cleanup(const char *lvstore_name)
 {
-	return writeback_unlink(lvstore_name, NULL, true);
+	return writeback_unlink(lvstore_name, NULL, true, false);
 }
 
 int
@@ -1354,5 +1359,15 @@ s3_writeback_discard(const char *lvstore_name, const uint8_t *instance_id)
 	if (!instance_id || instance_id_is_zero(instance_id)) {
 		return -EINVAL;
 	}
-	return writeback_unlink(lvstore_name, instance_id, false);
+	return writeback_unlink(lvstore_name, instance_id, false, false);
+}
+
+int
+s3_writeback_discard_check(const char *lvstore_name,
+			   const uint8_t *instance_id)
+{
+	if (!instance_id || instance_id_is_zero(instance_id)) {
+		return -EINVAL;
+	}
+	return writeback_unlink(lvstore_name, instance_id, false, true);
 }

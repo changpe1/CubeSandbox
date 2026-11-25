@@ -28,6 +28,7 @@
 #include "s3lvol/s3_client.h"
 #include "s3lvol/s3_spawner.h"
 #include "s3_copy_xml.h"
+#include "s3_list_xml.h"
 
 /* ==========================================================================
  * Internal structures
@@ -146,6 +147,7 @@ struct s3_request {
 	union {
 		s3_op_cb   op_cb;
 		s3_get_cb  get_cb;
+		s3_list_cb list_cb;
 	} cb;
 	void                            *cb_arg;
 
@@ -154,6 +156,12 @@ struct s3_request {
 	/* true for s3_get_range() (callback carries a byte count), false for
 	 * every other op. Selects which arm of ->cb to invoke. */
 	bool                             is_get;
+
+	/* LIST: ->buf accumulates the XML (grown on demand, up to
+	 * S3_LIST_XML_MAX); the parsed page lives here until the callback has
+	 * run, and is freed right after it. */
+	bool                             is_list;
+	struct s3_list_page              list_page;
 
 	/* SPDK thread that submitted the request, captured at submit time.
 	 *
@@ -337,7 +345,17 @@ crt_error_to_errno(int aws_error, int http_status)
 static void
 s3_request_invoke_cb(struct s3_request *req)
 {
-	if (req->is_get) {
+	if (req->is_list) {
+		if (req->cb.list_cb) {
+			req->cb.list_cb(req->cb_arg,
+					(const char *const *)req->list_page.keys,
+					req->list_page.n_keys,
+					req->list_page.truncated ?
+					req->list_page.next_token : NULL,
+					req->status);
+		}
+		s3_list_page_free(&req->list_page);
+	} else if (req->is_get) {
 		if (req->cb.get_cb) {
 			req->cb.get_cb(req->cb_arg, req->bytes_read, req->status);
 		}
@@ -1956,4 +1974,213 @@ s3_copy_object(struct s3_client *client,
 	return 0;
 }
 
+/* ==========================================================================
+ * LIST OBJECTS (V2)
+ *
+ * A DEFAULT meta request: CRT has no list type for the C client, and one page
+ * is a single small GET anyway. The XML is accumulated into a private buffer
+ * and parsed on the CRT thread at finish, so the owner thread only sees the
+ * result.
+ *
+ * The buffer is plain malloc rather than the CRT allocator because it is grown
+ * with realloc, and the parsed page is malloc'd by s3_list_xml.h too: one
+ * allocator for everything this request frees.
+ * ========================================================================== */
+
+#define S3_LIST_BUF_INITIAL (64u * 1024)
+
+static int
+s3_list_body_callback(struct aws_s3_meta_request *meta_request,
+		      const struct aws_byte_cursor *body,
+		      uint64_t range_start, void *user_data)
+{
+	struct s3_request *req = user_data;
+
+	(void)meta_request;
+	(void)range_start;
+
+	if (!body || body->len == 0) {
+		return AWS_OP_SUCCESS;
+	}
+	if (req->bytes_read + body->len > S3_LIST_XML_MAX) {
+		SPDK_ERRLOG("ListObjectsV2 %s: response exceeds %u bytes; "
+			    "cancelling\n", req->key_buf, S3_LIST_XML_MAX);
+		return aws_raise_error(AWS_ERROR_S3_CANCELED);
+	}
+	if (req->bytes_read + body->len > req->len) {
+		uint64_t cap = req->len ? req->len : S3_LIST_BUF_INITIAL;
+		void *grown;
+
+		while (cap < req->bytes_read + body->len) {
+			cap *= 2;
+		}
+		if (cap > S3_LIST_XML_MAX) {
+			cap = S3_LIST_XML_MAX;
+		}
+		grown = realloc(req->buf, cap);
+		if (!grown) {
+			return aws_raise_error(AWS_ERROR_OOM);
+		}
+		req->buf = grown;
+		req->len = cap;
+	}
+	memcpy((char *)req->buf + req->bytes_read, body->ptr, body->len);
+	req->bytes_read += body->len;
+	return AWS_OP_SUCCESS;
+}
+
+static void
+s3_list_finished(struct aws_s3_meta_request *meta_request,
+		 const struct aws_s3_meta_request_result *result,
+		 void *user_data)
+{
+	struct s3_request *req = user_data;
+
+	if (result->error_code != AWS_ERROR_SUCCESS) {
+		SPDK_ERRLOG("ListObjectsV2 failed: prefix=%s, error=%d (%s), http=%d\n",
+			    req->key_buf, result->error_code,
+			    aws_error_str(result->error_code),
+			    result->response_status);
+		req->status = crt_error_to_errno(result->error_code,
+						result->response_status);
+	} else {
+		req->status = s3_list_xml_parse(req->buf ? req->buf : "",
+						(size_t)req->bytes_read,
+						&req->list_page);
+		if (req->status != 0) {
+			SPDK_ERRLOG("ListObjectsV2 prefix=%s: could not parse the "
+				    "%" PRIu64 " byte response: %d\n",
+				    req->key_buf, req->bytes_read, req->status);
+		}
+	}
+
+	assert(S3_STAT_GET(req->client, inflight) > 0);
+	S3_STAT_DEC(req->client, inflight);
+
+	aws_s3_meta_request_release(meta_request);
+
+	free(req->buf);
+	req->buf = NULL;
+
+	s3_request_complete(req);
+}
+
+int
+s3_list(struct s3_client *client, const char *prefix,
+	const char *continuation_token, uint32_t max_keys,
+	s3_list_cb cb, void *cb_arg)
+{
+	struct s3_request *req;
+	/* "/" + bucket + "?" + query. The query holds the prefix and the token,
+	 * each at most tripled by percent-encoding. */
+	char path[S3_MAX_BUCKET_LEN + 3 * 2 * S3_MAX_KEY_LEN + 128];
+	size_t used;
+	int rc;
+
+	if (!client || !prefix || !cb) {
+		return -EINVAL;
+	}
+	if (strlen(prefix) >= S3_MAX_KEY_LEN ||
+	    (continuation_token && strlen(continuation_token) >= S3_MAX_KEY_LEN)) {
+		return -ENAMETOOLONG;
+	}
+	if (max_keys == 0 || max_keys > 1000) {
+		max_keys = 1000;
+	}
+
+	/* The signer decodes and then canonically re-encodes the query, and
+	 * sorts it, so the order here does not matter -- but every value has to
+	 * be percent-encoded on the wire. */
+	if (client->use_path_style) {
+		rc = snprintf(path, sizeof(path), "/%s?", client->bucket);
+	} else {
+		rc = snprintf(path, sizeof(path), "/?");
+	}
+	if (rc < 0 || (size_t)rc >= sizeof(path)) {
+		return -ENAMETOOLONG;
+	}
+	used = (size_t)rc;
+	rc = snprintf(path + used, sizeof(path) - used,
+		      "list-type=2&max-keys=%u&prefix=", max_keys);
+	if (rc < 0 || (size_t)rc >= sizeof(path) - used) {
+		return -ENAMETOOLONG;
+	}
+	used += (size_t)rc;
+	used = s3_list_query_append(path, sizeof(path), used, prefix);
+	if (used == SIZE_MAX) {
+		return -ENAMETOOLONG;
+	}
+	if (continuation_token) {
+		static const char tok[] = "&continuation-token=";
+
+		if (used + sizeof(tok) >= sizeof(path)) {
+			return -ENAMETOOLONG;
+		}
+		memcpy(path + used, tok, sizeof(tok));
+		used += sizeof(tok) - 1;
+		used = s3_list_query_append(path, sizeof(path), used,
+					    continuation_token);
+		if (used == SIZE_MAX) {
+			return -ENAMETOOLONG;
+		}
+	}
+
+	req = aws_mem_calloc(client->app_ctx->allocator, 1, sizeof(*req));
+	if (!req) {
+		return -ENOMEM;
+	}
+
+	req->client       = client;
+	req->allocator    = client->app_ctx->allocator;
+	req->is_list      = true;
+	req->cb.list_cb   = cb;
+	req->cb_arg       = cb_arg;
+	req->owner_thread = spdk_get_thread();
+
+	/* key_buf carries the prefix for log messages only. */
+	snprintf(req->key_buf, sizeof(req->key_buf), "%s", prefix);
+
+	struct aws_s3_meta_request_options options = {
+		.type            = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+		.operation_name  = aws_byte_cursor_from_c_str("ListObjectsV2"),
+		.user_data       = req,
+		.signing_config  = &client->signing_config,
+		.body_callback   = s3_list_body_callback,
+		.finish_callback = s3_list_finished,
+	};
+
+	options.message = aws_http_message_new_request(client->app_ctx->allocator);
+	if (!options.message) {
+		aws_mem_release(client->app_ctx->allocator, req);
+		return -ENOMEM;
+	}
+
+	s3_set_common_headers(options.message, client);
+	aws_http_message_set_request_method(options.message, aws_http_method_get);
+	if (aws_http_message_set_request_path(options.message,
+					      aws_byte_cursor_from_c_str(path)) !=
+	    AWS_OP_SUCCESS) {
+		aws_http_message_release(options.message);
+		aws_mem_release(client->app_ctx->allocator, req);
+		return -ENOMEM;
+	}
+
+	S3_STAT_INC(client, inflight);
+
+	struct aws_s3_meta_request *meta_req =
+		aws_s3_client_make_meta_request(client->aws_client, &options);
+	aws_http_message_release(options.message);
+
+	if (!meta_req) {
+		SPDK_ERRLOG("ListObjectsV2: failed to create meta request for "
+			    "prefix=%s: %s\n", prefix,
+			    aws_error_str(aws_last_error()));
+		S3_STAT_DEC(client, inflight);
+		aws_mem_release(client->app_ctx->allocator, req);
+		return -EIO;
+	}
+	/* Do NOT touch req past this point. */
+
+	return 0;
+}
 

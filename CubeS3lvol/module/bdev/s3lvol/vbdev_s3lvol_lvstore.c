@@ -38,6 +38,7 @@
 #include "s3lvol/s3_chunk_map.h"
 #include "s3lvol/s3_client.h"
 #include "s3lvol/s3_export.h"
+#include "s3lvol/s3_incarnation.h"
 #include "s3lvol/s3_owner.h"
 #include "s3lvol/s3_journal.h"
 #include "s3lvol/s3_local_dev.h"
@@ -83,6 +84,12 @@ struct s3lvol_lvstore {
 	struct s3_local_dev     *local_dev;
 	struct s3_journal       *journal;
 	struct s3_wal           *wal;
+
+	/* Ships the journal to S3 so that S3 alone can rebuild the chunk map.
+	 * NULL in direct-to-S3 mode, where there is no journal to ship. Created
+	 * alongside the journal and destroyed with it: the bs_dev drains it but
+	 * does not own it. */
+	struct s3_jship         *jship;
 
 	/* True once <name>/meta/owner in S3 says this process owns the lvstore.
 	 * Tracked so release can verify the exact claim and publish its
@@ -161,6 +168,14 @@ struct lvs_setup_ctx {
 
 	/* Attach only. */
 	bool                     attaching;
+	/* Attach with no usable local device: the super block, the journal and
+	 * the WAL are all formatted fresh, and the chunk map is rebuilt from the
+	 * checkpoint and the shipped journal segments alone. */
+	bool                     rebuilding;
+	/* Rebuild only: the highest LSN the segment chain in S3 reaches. The
+	 * freshly formatted journal has to be numbered above it, or the next
+	 * segment uploaded would claim a range it does not hold. */
+	uint64_t                 s3_lsn;
 	/* Re-entry guard while the process-shared ring is replayed before
 	 * blobstore is allowed to issue reads. */
 	bool                     writeback_recovered;
@@ -169,6 +184,40 @@ struct lvs_setup_ctx {
 	bool                     bstore_recorded;
 	/* Take the lvstore over even if S3 says somebody else holds it. */
 	bool                     force;
+
+	/* The lvstore's generation, as `<lvs>/meta/incarnation` reads. Zero
+	 * means the object does not exist, i.e. an lvstore that predates the
+	 * mechanism. On the create and rebuild paths it holds the value this
+	 * run publishes, which the tail then stamps onto the disk. */
+	uint64_t                 s3_incarnation;
+	/* What the local disk claims, or 0 when it claims nothing. Compared
+	 * against s3_incarnation before the lvstore is claimed, and the two are
+	 * reconciled once it is. */
+	uint64_t                 local_incarnation;
+	/* The operator asked to adopt a superseded disk and the check found the
+	 * mismatch that makes that meaningful. Carried past the owner acquire
+	 * because the generation may only be published once the lvstore is
+	 * actually ours. */
+	bool                     adopt_incarnation;
+
+	/* The generation document as this run last read or published it. Its
+	 * takeover baseline decides two things: on an adopt, what S3 has to
+	 * still match; and on every attach of a generation that took over,
+	 * whether the chain end has yet to be recorded before shipping starts
+	 * (lvs_attach_journal_replayed()). See s3_incarnation.h. */
+	struct s3_incarnation_info inc_doc;
+	/* The checkpoint header read before a takeover (rebuild or adopt) is
+	 * published, which becomes the baseline published with it. */
+	uint64_t                 takeover_ckpt_gen;
+	uint64_t                 takeover_ckpt_lsn;
+
+	/* The entry check found a non-empty write-back ring and the operator
+	 * authorised discarding it. Carried rather than acted on immediately:
+	 * the discard verifies the ring against this lvstore's uuid, which the
+	 * checkpoint probe has not read yet at that point, and destroying local
+	 * recovery data before knowing the lvstore can even be claimed would
+	 * throw it away on behalf of an attempt that then fails. */
+	bool                     discard_writeback;
 	/* Journal LSN to replay from, i.e. what the last checkpoint covered. */
 	uint64_t                 from_lsn;
 	/* uuid recorded on the local device; all-zeroes when the create never got
@@ -283,12 +332,20 @@ struct lvs_destroy_ctx {
 	 * retry of this destroy will find it, only GC will. */
 	bool                    lost_keys;
 
+	/* The journal segments are the one group of objects whose names cannot
+	 * be derived: they are named by the LSN range they cover. So they are
+	 * listed, after the unload -- which is also when the list is complete,
+	 * since the unload ships the last of them. */
+	char                   *seg_prefix;
+	char                   *seg_token;
+
 	/* First delete error. Does not stop the remaining deletes: the lvstore is
 	 * already unloaded, so stopping would leave strictly more behind. */
 	int                     delete_status;
 };
 
 static void lvs_destroy_finish(struct lvs_destroy_ctx *ctx, int status);
+static void lvs_destroy_issue(struct lvs_destroy_ctx *ctx);
 
 /* Record one key for later deletion. */
 static int
@@ -398,6 +455,8 @@ lvs_destroy_finish(struct lvs_destroy_ctx *ctx, int status)
 		free(ctx->keys[i]);
 	}
 	free(ctx->keys);
+	free(ctx->seg_prefix);
+	free(ctx->seg_token);
 	if (ctx->client) {
 		s3_client_put(ctx->client);
 	}
@@ -432,11 +491,75 @@ lvs_destroy_reap(void *cb_arg, struct s3_chunk_map *map)
 	s3_chunk_map_foreach(map, lvs_destroy_reap_one, ctx);
 }
 
+static void lvs_destroy_list_segments(struct lvs_destroy_ctx *ctx);
+
+/* The journal segments. Listed rather than derived -- their names are LSN
+ * ranges -- and listed after the unload, which is also the only point at which
+ * the list is complete: the unload ships whatever the journal still had.
+ *
+ * A listing failure does not stop the destroy. The data objects are already
+ * accounted for and the lvstore is gone; refusing to continue would leave
+ * strictly more behind. The segments left over are orphans under a prefix
+ * nothing references, which is what GC is for -- said in the log so it is not
+ * a silent outcome. */
+static void
+lvs_destroy_segments_listed(void *cb_arg, const char *const *keys,
+			    uint32_t n_keys, const char *next_token, int status)
+{
+	struct lvs_destroy_ctx *ctx = cb_arg;
+	uint32_t i;
+
+	if (status != 0) {
+		SPDK_WARNLOG("lvstore '%s': could not list the journal segments "
+			     "under '%s' (%s); they are left behind for GC\n",
+			     ctx->lvs_name, ctx->seg_prefix,
+			     spdk_strerror(-status));
+		lvs_destroy_issue(ctx);
+		return;
+	}
+
+	for (i = 0; i < n_keys; i++) {
+		lvs_destroy_add_key_checked(ctx, keys[i]);
+	}
+
+	free(ctx->seg_token);
+	ctx->seg_token = NULL;
+	if (next_token) {
+		ctx->seg_token = strdup(next_token);
+		if (!ctx->seg_token) {
+			SPDK_WARNLOG("lvstore '%s': out of memory paging through "
+				     "the journal segments; the rest is left for "
+				     "GC\n", ctx->lvs_name);
+			ctx->lost_keys = true;
+			lvs_destroy_issue(ctx);
+			return;
+		}
+		lvs_destroy_list_segments(ctx);
+		return;
+	}
+
+	lvs_destroy_issue(ctx);
+}
+
+static void
+lvs_destroy_list_segments(struct lvs_destroy_ctx *ctx)
+{
+	int rc;
+
+	rc = s3_list(ctx->client, ctx->seg_prefix, ctx->seg_token, 0,
+		     lvs_destroy_segments_listed, ctx);
+	if (rc != 0) {
+		SPDK_WARNLOG("lvstore '%s': could not submit the journal segment "
+			     "listing (%s); they are left behind for GC\n",
+			     ctx->lvs_name, spdk_strerror(-rc));
+		lvs_destroy_issue(ctx);
+	}
+}
+
 static void
 lvs_destroy_unload_done(void *cb_arg, int lvserrno)
 {
 	struct lvs_destroy_ctx *ctx = cb_arg;
-	uint32_t i;
 
 	if (lvserrno != 0) {
 		/* Nothing has been deleted, so the lvstore is intact and staying:
@@ -449,6 +572,19 @@ lvs_destroy_unload_done(void *cb_arg, int lvserrno)
 
 	/* The lvstore is gone from here on -- only ctx->lvs_name and ctx->client
 	 * remain valid. */
+	if (ctx->seg_prefix) {
+		lvs_destroy_list_segments(ctx);
+		return;
+	}
+	lvs_destroy_issue(ctx);
+}
+
+/* Fire every recorded delete. */
+static void
+lvs_destroy_issue(struct lvs_destroy_ctx *ctx)
+{
+	uint32_t i;
+
 	if (ctx->n_keys == 0) {
 		lvs_destroy_finish(ctx, 0);
 		return;
@@ -483,6 +619,12 @@ s3lvol_lvstore_destroy(struct s3lvol_lvstore *lvs,
 {
 	static const char * const meta_suffix[] = {
 		"owner", "checkpoint", "exports.json", "imports.json",
+		/* The generation counter goes with the lvstore it counted. A
+		 * recreate under the same name starts from 1 again, and a disk
+		 * left over from the destroyed lvstore is not let in by that:
+		 * its record names the old lvstore uuid, which no longer
+		 * matches. */
+		"incarnation",
 	};
 	struct lvs_destroy_ctx *ctx;
 	const struct s3_target *target;
@@ -544,6 +686,23 @@ s3lvol_lvstore_destroy(struct s3lvol_lvstore *lvs,
 		snprintf(key, sizeof(key), "%s/meta/%s", lvs->name,
 			 meta_suffix[n]);
 		lvs_destroy_add_key_checked(ctx, key);
+	}
+
+	/* The journal segments cannot be named up front, so remember where to
+	 * list them. Skipped in direct-to-S3 mode, where none were ever
+	 * written. */
+	if (lvs->jship) {
+		char seg[LVS_DESTROY_KEY_MAX];
+
+		if (s3_jship_segment_prefix(lvs->name, seg, sizeof(seg)) == 0) {
+			ctx->seg_prefix = strdup(seg);
+		}
+		if (!ctx->seg_prefix) {
+			SPDK_WARNLOG("lvstore '%s': its journal segments cannot "
+				     "be listed and will be left for GC\n",
+				     lvs->name);
+			ctx->lost_keys = true;
+		}
 	}
 
 	/* Export manifests, collected now because the registry holding them is
@@ -760,6 +919,14 @@ s3lvol_lvstore_release_local(struct s3lvol_lvstore *lvs)
 	/* Closed by the bs_dev, which owns the flusher that writes it. */
 	lvs->wal = NULL;
 
+	/* Before the journal: it holds a listener pointing at the jship, and the
+	 * jship's last act is deleting objects, which needs neither. The bs_dev
+	 * has already drained it by the time this runs -- that is exactly what
+	 * s3_bs_dev_set_destroy_cb() waits for. */
+	if (lvs->jship) {
+		s3_jship_destroy(lvs->jship);
+		lvs->jship = NULL;
+	}
 	if (lvs->journal) {
 		s3_journal_destroy(lvs->journal);
 		lvs->journal = NULL;
@@ -890,6 +1057,12 @@ lvs_setup_report(struct lvs_setup_ctx *ctx)
 		return;
 	}
 
+	/* All setup writes to block 0 (uuid, incarnation) and any takeover
+	 * baseline are complete: allow periodic and explicit checkpoints. */
+	if (lvs->bs_dev) {
+		s3_bs_dev_hold_checkpoints(lvs->bs_dev, false);
+	}
+
 	TAILQ_INSERT_TAIL(&g_lvstores, lvs, link);
 
 	/* Deletes that were asked for before the last restart and could not be
@@ -963,8 +1136,13 @@ lvs_setup_fail(struct lvs_setup_ctx *ctx, int status)
 	lvs_setup_report(ctx);
 }
 
-/* Last step of a successful create: record which lvstore this local device
- * belongs to, so a later attach can refuse to pair it with a different one.
+/* Defined with the incarnation gate further down: the last thing both the create
+ * and the rebuild tail do is make the disk's generation agree with S3's. */
+static void lvs_setup_finish_incarnation(struct lvs_setup_ctx *ctx);
+
+/* Second to last step of a successful create: record which lvstore this local
+ * device belongs to, so a later attach can refuse to pair it with a different
+ * one.
  *
  * A failure here does not fail the create. The lvstore is up and correct; only
  * the attach-time check degrades from "name and uuid" to "name only". Unwinding
@@ -980,8 +1158,11 @@ lvs_create_uuid_recorded(void *cb_arg, int status)
 			     "to check the name\n", ctx->lvs->name, status);
 	}
 
-	ctx->status = 0;
-	lvs_setup_report(ctx);
+	/* The uuid says *which* lvstore the disk belongs to; the generation says
+	 * whether it is still the current copy of it. Stamped from here because
+	 * this is the one point both the create and the rebuild chains pass
+	 * through with blobstore loaded, i.e. with the real uuid in hand. */
+	lvs_setup_finish_incarnation(ctx);
 }
 
 static void lvs_unload_ignored(void *cb_arg, int lvserrno);
@@ -1035,7 +1216,18 @@ s3lvol_lvs_init_cb(void *cb_arg, struct spdk_lvol_store *lvol_store, int lvserrn
 	if (lvs->local_dev) {
 		/* Only knowable now: blobstore generates the uuid and refuses to
 		 * take one from outside, so the disk was formatted with zeroes
-		 * there. */
+		 * there. The journal segments already shipped carry zeroes too,
+		 * which a replay of this prefix accepts -- the uuid is there to
+		 * recognise a *different* lvstore's leftovers. */
+		if (lvs->jship) {
+			rc = s3_jship_set_lvs_uuid(lvs->jship, &lvol_store->uuid);
+			if (rc != 0) {
+				SPDK_WARNLOG("lvstore '%s': could not stamp the "
+					     "lvstore uuid into its journal "
+					     "segments: %s\n", lvs->name,
+					     spdk_strerror(-rc));
+			}
+		}
 		s3_local_dev_set_lvs_uuid(lvs->local_dev, &lvol_store->uuid,
 					  lvs_create_uuid_recorded, ctx);
 		return;
@@ -1082,11 +1274,30 @@ lvs_create_start_blobstore(struct lvs_setup_ctx *ctx)
 	}
 
 	if (lvs->journal) {
+		/* Hold checkpoints until the create chain finishes stamping
+		 * block 0 (lvs_uuid and incarnation) in lvs_setup_report(). */
+		s3_bs_dev_hold_checkpoints(lvs->bs_dev, true);
+
 		rc = s3_bs_dev_attach_journal(lvs->bs_dev, lvs->journal,
 					      lvs->local_dev);
 		if (rc != 0) {
 			SPDK_ERRLOG("Failed to attach the journal to '%s': %d\n",
 				    lvs->name, rc);
+			lvs_setup_fail(ctx, rc);
+			return;
+		}
+
+		/* Before blobstore writes anything: from here on every durable
+		 * journal record is shipped, and no superseded object is deleted
+		 * until S3 has the mapping that replaced it. A fresh lvstore has
+		 * no history in S3 to replay, so shipping starts at LSN 0. */
+		rc = s3_bs_dev_attach_jship(lvs->bs_dev, lvs->jship);
+		if (rc == 0) {
+			rc = s3_jship_start(lvs->jship, 0);
+		}
+		if (rc != 0) {
+			SPDK_ERRLOG("Failed to start journal shipping for '%s': "
+				    "%s\n", lvs->name, spdk_strerror(-rc));
 			lvs_setup_fail(ctx, rc);
 			return;
 		}
@@ -1215,10 +1426,42 @@ lvs_create_wal_done(void *cb_arg, struct s3_wal *wal, int status)
 	lvs_create_start_blobstore(ctx);
 }
 
+/* Create the journal shipper for this lvstore.
+ *
+ * Both chains call it, right after the journal exists and long before the first
+ * write can be acknowledged -- which is the requirement: a record that becomes
+ * durable before the shipper is attached is never shipped, and the object it
+ * superseded has already been deleted by then.
+ *
+ * \c lvs_uuid may be all-zeroes on the create path (blobstore has not assigned
+ * one yet); it is filled in later, see s3_jship_set_lvs_uuid().
+ */
+static int
+lvs_jship_create(struct s3lvol_lvstore *lvs, const struct spdk_uuid *lvs_uuid)
+{
+	struct s3_jship_opts jopts = {};
+	int rc;
+
+	if (!lvs->journal) {
+		/* Direct-to-S3 mode: nothing persists the chunk map locally, so
+		 * there is no local history for S3 to be missing. */
+		return 0;
+	}
+
+	rc = s3_jship_create(lvs->client, lvs->name, lvs_uuid, &jopts,
+			     &lvs->jship);
+	if (rc != 0) {
+		SPDK_ERRLOG("lvstore '%s': could not create the journal "
+			    "shipper: %s\n", lvs->name, spdk_strerror(-rc));
+	}
+	return rc;
+}
+
 static void
 lvs_create_journal_done(void *cb_arg, struct s3_journal *journal, int status)
 {
 	struct lvs_setup_ctx *ctx = cb_arg;
+	int rc;
 
 	if (status != 0) {
 		SPDK_ERRLOG("Failed to format the journal on '%s': %d\n",
@@ -1228,6 +1471,12 @@ lvs_create_journal_done(void *cb_arg, struct s3_journal *journal, int status)
 	}
 
 	ctx->lvs->journal = journal;
+
+	rc = lvs_jship_create(ctx->lvs, NULL);
+	if (rc != 0) {
+		lvs_setup_fail(ctx, rc);
+		return;
+	}
 
 	s3_wal_create(ctx->lvs->local_dev, NULL, lvs_create_wal_done, ctx);
 }
@@ -1334,10 +1583,6 @@ err:
 	return rc;
 }
 
-/* Defined with the attach chain below; both chains resume through the shared
- * owner callback. */
-static void lvs_attach_after_owner(struct lvs_setup_ctx *ctx);
-
 /* Everything the create chain does after it owns the lvstore. */
 static void
 lvs_create_after_owner(struct lvs_setup_ctx *ctx)
@@ -1389,38 +1634,75 @@ lvs_create_after_owner(struct lvs_setup_ctx *ctx)
  *
  * Neither is exotic. The first one happened here.
  *
- * `<prefix>/meta/checkpoint` is the marker used because it is the only object with
- * a deterministic name that outlives a clean shutdown: data objects are uuid-named
- * and cannot be enumerated, and meta/owner is by design transient.
+ * Two markers are consulted, because neither covers the other's case:
  *
- * What this does not cover: an lvstore created and cleanly stopped before its first
- * checkpoint ever ran. Its prefix holds nothing but uuid-named data objects, and
- * nothing here can find them. Closing that needs either a working list or an
- * identity object written at create time -- the latter is a small change, but it
- * adds an object whose lifecycle has to be right in every delete path, and getting
- * that wrong turns "create refuses over live data" into "create refuses forever".
- * Left alone deliberately; the window is a create followed by a clean stop with no
- * checkpoint in between.
+ *   - `<prefix>/meta/checkpoint`, by HEAD. The first object with a deterministic
+ *     name that outlives a clean shutdown -- data objects are uuid-named, and
+ *     meta/owner is by design transient.
+ *   - `<prefix>/meta/journal/`, by LIST. This closes the case the checkpoint
+ *     HEAD cannot see: an lvstore created and cleanly stopped before its first
+ *     checkpoint ever ran. It has no checkpoint object, but it does have journal
+ *     segments from its very first write, and unlike data objects they live
+ *     under a prefix that can be listed.
  *
- * --force skips the check, and has to: it is the documented way to take over a
- * prefix, and it is also the only escape if a checkpoint object is somehow left
- * behind by a prefix that is genuinely dead.
+ * What is still not covered: a prefix whose lvstore predates journal shipping
+ * and was stopped before its first checkpoint. Nothing in it has a findable
+ * name.
+ *
+ * --force skips both, and has to: it is the documented way to take over a
+ * prefix, and it is also the only escape if a checkpoint object or a segment is
+ * somehow left behind by a prefix that is genuinely dead.
  */
+static void
+lvs_create_prefix_refuse(struct lvs_setup_ctx *ctx, const char *found)
+{
+	SPDK_ERRLOG("refusing to create lvstore '%s': the key prefix '%s/' in "
+		    "this bucket already holds a blobstore (found %s)\n",
+		    ctx->lvs->name, ctx->lvs->name, found);
+	SPDK_ERRLOG("creating over it would write a fresh super block on top of "
+		    "live data. Attach it instead, or pick another lvstore name; "
+		    "pass force=true only if you know this prefix is dead\n");
+	lvs_setup_fail(ctx, -EEXIST);
+}
+
+static void
+lvs_create_segments_listed(void *cb_arg, const char *const *keys,
+			   uint32_t n_keys, const char *next_token, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		/* Same reasoning as the HEAD below: an unanswered question must
+		 * not be answered destructively. */
+		SPDK_ERRLOG("refusing to create lvstore '%s': cannot tell whether "
+			    "the prefix '%s/' is already in use (listing "
+			    "%s/meta/journal/ failed: %s)\n",
+			    ctx->lvs->name, ctx->lvs->name, ctx->lvs->name,
+			    spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+
+	if (n_keys > 0) {
+		lvs_create_prefix_refuse(ctx, keys[0]);
+		return;
+	}
+
+	lvs_create_after_owner(ctx);
+}
+
 static void
 lvs_create_prefix_checked(void *cb_arg, int status)
 {
 	struct lvs_setup_ctx *ctx = cb_arg;
+	char seg_prefix[LVS_DESTROY_KEY_MAX];
+	char found[S3_LVS_NAME_MAX + sizeof("/meta/checkpoint")];
+	int rc;
 
 	if (status == 0) {
-		SPDK_ERRLOG("refusing to create lvstore '%s': the key prefix "
-			    "'%s/' in this bucket already holds a blobstore "
-			    "(found %s/meta/checkpoint)\n",
-			    ctx->lvs->name, ctx->lvs->name, ctx->lvs->name);
-		SPDK_ERRLOG("creating over it would write a fresh super block on "
-			    "top of live data. Attach it instead, or pick another "
-			    "lvstore name; pass force=true only if you know this "
-			    "prefix is dead\n");
-		lvs_setup_fail(ctx, -EEXIST);
+		snprintf(found, sizeof(found), "%s/meta/checkpoint",
+			 ctx->lvs->name);
+		lvs_create_prefix_refuse(ctx, found);
 		return;
 	}
 
@@ -1438,7 +1720,20 @@ lvs_create_prefix_checked(void *cb_arg, int status)
 		return;
 	}
 
-	lvs_create_after_owner(ctx);
+	/* No checkpoint. Ask the segments, which exist from the first write on. */
+	rc = s3_jship_segment_prefix(ctx->lvs->name, seg_prefix,
+				     sizeof(seg_prefix));
+	if (rc == 0) {
+		rc = s3_list(ctx->lvs->client, seg_prefix, NULL, 1,
+			     lvs_create_segments_listed, ctx);
+	}
+	if (rc != 0) {
+		SPDK_ERRLOG("refusing to create lvstore '%s': the journal segment "
+			    "listing could not be submitted (%s), so whether the "
+			    "prefix is in use is unknown\n",
+			    ctx->lvs->name, spdk_strerror(-rc));
+		lvs_setup_fail(ctx, rc);
+	}
 }
 
 static void
@@ -1474,6 +1769,827 @@ lvs_create_prefix_check(struct lvs_setup_ctx *ctx)
 	}
 }
 
+/* ==========================================================================
+ * The incarnation gate
+ *
+ * `<lvs>/meta/incarnation` says which generation of the lvstore is current, and
+ * every disk carries its own copy of that number. The two agreeing is what
+ * makes a disk attachable; see include/s3lvol/s3_incarnation.h for why the
+ * owner marker cannot answer this question.
+ *
+ * Three rules shape the code below, and all three are easy to get wrong:
+ *
+ *   1. *The check happens before the lvstore is claimed.* A superseded disk is
+ *      refused without the attach having written anything anywhere, and in
+ *      particular without force being able to talk its way past -- force means
+ *      "the other holder is gone", which says nothing about which copy of the
+ *      data is current.
+ *
+ *   2. *Publishing happens after the lvstore is claimed.* Bumping the counter
+ *      retires every other disk, so doing it on the way to an ownership check
+ *      that then fails with -EBUSY would fence the node that legitimately holds
+ *      the lvstore. This is why the two halves are on opposite sides of
+ *      s3_owner_acquire() rather than together.
+ *
+ *   3. *S3 first, the disk second.* The object is the authority and the record
+ *      on the disk is a cache of it. A crash in between leaves a disk that does
+ *      not know its generation, which the next attach fixes by reading the
+ *      object; the reverse order leaves a disk claiming a generation nobody
+ *      issued.
+ *
+ * What is deliberately *not* handled is a disk that claims a generation while
+ * S3 has none. The order above makes it unreachable, so it is reported rather
+ * than repaired: the reachable ways to produce it are a bucket rolled back from
+ * a backup or an attach pointed at the wrong bucket, and quietly adopting the
+ * disk's number in either case would restore the lvstore to the wrong copy.
+ * ========================================================================== */
+
+static void lvs_attach_open_journal(struct lvs_setup_ctx *ctx);
+static void lvs_rebuild_format(struct lvs_setup_ctx *ctx);
+/* Defined just below: the gate's attach half ends by claiming the lvstore, and
+ * all three chains resume through that one callback. */
+static void lvs_setup_owner_acquired(void *cb_arg,
+				     const struct s3_owner_info *owner,
+				     int status);
+
+/* How far the generations have to be apart before the mismatch is worth
+ * spelling out in full. Any difference is fatal; this only chooses the wording.
+ */
+static void
+lvs_incarnation_refuse(struct lvs_setup_ctx *ctx, uint64_t s3_gen)
+{
+	SPDK_ERRLOG("lvstore '%s': this local device belongs to generation %"
+		    PRIu64 ", but '%s/meta/incarnation' says the current one is "
+		    "%" PRIu64 ". Refusing to attach\n",
+		    ctx->lvs->name, ctx->local_incarnation, ctx->lvs->name,
+		    s3_gen);
+
+	if (ctx->local_incarnation < s3_gen) {
+		SPDK_ERRLOG("lvstore '%s': the lvstore was taken over elsewhere "
+			    "-- by rebuild_from_s3 on a replacement node, most "
+			    "likely -- while this disk was away. Everything it "
+			    "still holds that never reached S3 predates that "
+			    "takeover, so replaying it would overwrite newer "
+			    "data and fork the journal segment chain\n",
+			    ctx->lvs->name);
+		SPDK_ERRLOG("lvstore '%s': if this node is being brought back as "
+			    "a *replica* of the current copy, rebuild it from S3 "
+			    "(rebuild_from_s3=true), which formats this device "
+			    "and reconstructs the chunk map. adopt_incarnation=true "
+			    "takes this disk back instead, but only while the "
+			    "generation that took over has not changed S3 yet -- "
+			    "typically a rebuild that failed part way\n",
+			    ctx->lvs->name);
+		return;
+	}
+
+	/* The disk is ahead of the authority, which the publish order makes
+	 * impossible for this code to have produced. */
+	SPDK_ERRLOG("lvstore '%s': the disk is *ahead* of the bucket. The "
+		    "generation is always published to S3 before it is written "
+		    "to a disk, so this pair cannot have been produced by a "
+		    "crash: either the bucket was restored from a backup, or "
+		    "this attach is pointed at a different bucket than the one "
+		    "the disk was used with. Check the endpoint and the bucket "
+		    "before overriding anything\n", ctx->lvs->name);
+}
+
+/* Both sides have been read; decide whether this disk may be attached at all.
+ * Nothing has been written yet and nothing is written from here -- a refusal
+ * costs an opened local device and nothing else. */
+static void
+lvs_incarnation_checked(void *cb_arg, const struct s3_incarnation_info *info,
+			int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+	const struct s3_super_block *sb = s3_local_dev_get_super(lvs->local_dev);
+
+	if (status != 0 && status != -ENOENT) {
+		/* s3_incarnation_get() logged the detail. An unanswered question
+		 * must not be answered permissively: this is the check that
+		 * keeps a superseded disk from replaying over newer data. */
+		SPDK_ERRLOG("lvstore '%s': cannot tell which generation of it is "
+			    "current, so refusing to attach. Fix the access to "
+			    "'%s/meta/incarnation' rather than working around "
+			    "this\n", lvs->name, lvs->name);
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+
+	ctx->s3_incarnation = status == 0 ? info->incarnation : 0;
+
+	if (status == -ENOENT) {
+		/* No counter in the bucket. Normal for an lvstore created before
+		 * this mechanism existed, and that is the case worth supporting
+		 * silently -- an upgrade must not need an operator. The disk is
+		 * let in and the counter is established once the lvstore is
+		 * ours.
+		 *
+		 * Known gap, accepted knowingly: an lvstore that was already
+		 * taken over on another node *before* this build was deployed
+		 * has no counter either, so whichever disk attaches first
+		 * becomes generation 1. Nothing in the bucket records the
+		 * takeover, so there is nothing here to read. */
+		if (ctx->local_incarnation != 0) {
+			lvs_incarnation_refuse(ctx, 0);
+			lvs_setup_fail(ctx, -ESTALE);
+			return;
+		}
+		if (ctx->opts.adopt_incarnation) {
+			SPDK_ERRLOG("lvstore '%s': adopt_incarnation=true, but no "
+				    "generation is recorded in S3 at all, so "
+				    "there is no takeover to hand back. Refused "
+				    "rather than ignored\n", lvs->name);
+			lvs_setup_fail(ctx, -EINVAL);
+			return;
+		}
+		SPDK_NOTICELOG("lvstore '%s': no generation recorded in S3 yet; "
+			       "establishing one for this lvstore\n", lvs->name);
+		goto claim;
+	}
+
+	ctx->inc_doc = *info;
+
+	/* The early strong identity check that the attach chain's header comment
+	 * has been asking for: the uuid comparison it describes only happens
+	 * once blobstore is loaded, by which point the WAL has been replayed.
+	 * This one happens before anything is touched. Best effort by
+	 * construction -- either side may predate its own uuid being known -- so
+	 * it only fires when both have a real value. */
+	if (!spdk_uuid_is_null(&info->lvs_uuid) &&
+	    !spdk_uuid_is_null(&sb->lvs_uuid) &&
+	    spdk_uuid_compare(&info->lvs_uuid, &sb->lvs_uuid) != 0) {
+		char want[SPDK_UUID_STRING_LEN], got[SPDK_UUID_STRING_LEN];
+
+		spdk_uuid_fmt_lower(want, sizeof(want), &info->lvs_uuid);
+		spdk_uuid_fmt_lower(got, sizeof(got), &sb->lvs_uuid);
+		SPDK_ERRLOG("lvstore '%s': the bucket's generation record names "
+			    "lvstore uuid %s, but this local device belongs to "
+			    "%s. Same name, different lvstore -- attaching would "
+			    "replay one lvstore's log into another\n",
+			    lvs->name, want, got);
+		lvs_setup_fail(ctx, -ESTALE);
+		return;
+	}
+
+	if (ctx->local_incarnation != 0 &&
+	    ctx->local_incarnation != ctx->s3_incarnation) {
+		if (!ctx->opts.adopt_incarnation) {
+			lvs_incarnation_refuse(ctx, ctx->s3_incarnation);
+			lvs_setup_fail(ctx, -ESTALE);
+			return;
+		}
+		/* What can be decided from the document alone is decided here,
+		 * before the lvstore is claimed. Whether S3 still matches the
+		 * baseline is checked once it is (lvs_adopt_check()), so the
+		 * generation being handed back cannot change it in between --
+		 * as far as the owner marker can promise that. */
+		if (ctx->local_incarnation > ctx->s3_incarnation) {
+			lvs_incarnation_refuse(ctx, ctx->s3_incarnation);
+			SPDK_ERRLOG("lvstore '%s': adopt_incarnation=true does not "
+				    "apply to a disk that is ahead of the bucket: "
+				    "there is no takeover to hand back\n",
+				    lvs->name);
+			lvs_setup_fail(ctx, -ESTALE);
+			return;
+		}
+		if (ctx->local_incarnation + 1 != ctx->s3_incarnation) {
+			SPDK_ERRLOG("lvstore '%s': adopt_incarnation=true, but this "
+				    "disk is generation %" PRIu64 " and the current "
+				    "one is %" PRIu64 ": it has been superseded more "
+				    "than once. The bucket only records the most "
+				    "recent takeover, so whether S3 still matches "
+				    "what this disk last saw cannot be checked. "
+				    "Refusing\n", lvs->name,
+				    ctx->local_incarnation, ctx->s3_incarnation);
+			lvs_setup_fail(ctx, -ESTALE);
+			return;
+		}
+		if (!info->has_takeover) {
+			SPDK_ERRLOG("lvstore '%s': adopt_incarnation=true, but "
+				    "generation %" PRIu64 " carries no record of "
+				    "what S3 held when it took over, so there is "
+				    "nothing to check S3 against. Refusing\n",
+				    lvs->name, ctx->s3_incarnation);
+			lvs_setup_fail(ctx, -ESTALE);
+			return;
+		}
+		SPDK_WARNLOG("lvstore '%s': adopt_incarnation=true -- will attach "
+			     "generation %" PRIu64 " of this lvstore although the "
+			     "current one is %" PRIu64 ", provided S3 still holds "
+			     "what it did at that takeover\n",
+			     lvs->name, ctx->local_incarnation,
+			     ctx->s3_incarnation);
+		ctx->adopt_incarnation = true;
+		goto claim;
+	}
+
+	if (ctx->opts.adopt_incarnation) {
+		SPDK_ERRLOG("lvstore '%s': adopt_incarnation=true, but there is "
+			    "nothing to adopt -- this disk %s. The flag exists to "
+			    "take a *superseded* disk back into service and retires "
+			    "the current one when it does, so it is refused rather "
+			    "than ignored here\n", lvs->name,
+			    ctx->local_incarnation == 0 ?
+			    "records no generation at all" :
+			    "already carries the current generation");
+		lvs_setup_fail(ctx, -EINVAL);
+		return;
+	}
+
+claim:
+	/* Claim the lvstore now: after the local device and the generation have
+	 * been read, because the marker records which lvstore uuid we think we
+	 * are attaching, but *before* the WAL is attached and the flusher starts
+	 * uploading. Anything later would mean a second owner had already
+	 * written to S3 by the time it was told it was not the owner. */
+	s3_owner_acquire(lvs->client, lvs->name, &sb->lvs_uuid, ctx->force,
+			 lvs_setup_owner_acquired, ctx);
+}
+
+/* ==========================================================================
+ * Reconciling once the lvstore is ours
+ *
+ * Three ways to arrive here needing a write, and they differ only in what is
+ * published:
+ *
+ *   - the bucket has no counter (a pre-upgrade lvstore): publish 1
+ *   - the operator is adopting a superseded disk: publish one past the current
+ *     generation, so the disk that *was* current is retired in turn
+ *   - the bucket has a counter the disk does not know: nothing to publish, just
+ *     cache it on the disk
+ * ========================================================================== */
+
+static void
+lvs_attach_incarnation_stamped(void *cb_arg, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		/* Not fatal. The authority in S3 is already correct, so the only
+		 * cost is that the next attach of this disk reads -ENOENT from
+		 * it and stamps it again. Failing an otherwise healthy attach
+		 * over a cache write would be the worse trade. */
+		SPDK_WARNLOG("lvstore '%s': could not record generation %" PRIu64
+			     " on the local device (%s); the next attach will "
+			     "stamp it again\n", ctx->lvs->name,
+			     ctx->s3_incarnation, spdk_strerror(-status));
+	} else {
+		ctx->local_incarnation = ctx->s3_incarnation;
+	}
+
+	lvs_attach_open_journal(ctx);
+}
+
+static void
+lvs_attach_incarnation_published(void *cb_arg, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+	const struct s3_super_block *sb = s3_local_dev_get_super(lvs->local_dev);
+
+	if (status != 0) {
+		if (ctx->adopt_incarnation) {
+			/* Fatal here, unlike the case below. The whole point of
+			 * the adopt was to make this disk the current generation;
+			 * carrying on without having published it would leave
+			 * exactly the mismatch that was just refused, except now
+			 * with the attach proceeding. */
+			SPDK_ERRLOG("lvstore '%s': could not publish the new "
+				    "generation (%s), so this disk has not been "
+				    "adopted. Refusing to continue\n",
+				    lvs->name, spdk_strerror(-status));
+			lvs_setup_fail(ctx, status);
+			return;
+		}
+		/* Establishing the counter for a pre-upgrade lvstore. Failing
+		 * the attach would make this build unable to start an lvstore
+		 * that the previous one started fine; the protection simply
+		 * stays off until a later attach manages the write. */
+		SPDK_WARNLOG("lvstore '%s': could not establish a generation in "
+			     "S3 (%s). The lvstore is attached, but until this "
+			     "write succeeds a disk superseded by a rebuild "
+			     "cannot be recognised as such\n",
+			     lvs->name, spdk_strerror(-status));
+		ctx->s3_incarnation = 0;
+		lvs_attach_open_journal(ctx);
+		return;
+	}
+
+	s3_local_dev_set_incarnation(lvs->local_dev, &sb->lvs_uuid,
+				     ctx->s3_incarnation,
+				     lvs_attach_incarnation_stamped, ctx);
+}
+
+/* The generation document is republished, so the baseline is decided here.
+ *
+ * Adopting is itself a takeover -- it retires the disk that was current -- so
+ * it records a baseline exactly as a rebuild does: the checkpoint the adopt
+ * check just compared, and the chain end later, before shipping starts. That
+ * is what lets the retired disk be adopted back in turn, under the same
+ * condition. Establishing the counter for a pre-upgrade lvstore is not a
+ * takeover and records none. */
+static void
+lvs_attach_publish(struct lvs_setup_ctx *ctx)
+{
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+	const struct s3_super_block *sb = s3_local_dev_get_super(lvs->local_dev);
+	uint64_t publish = 0;
+
+	if (ctx->adopt_incarnation) {
+		publish = ctx->s3_incarnation + 1;
+	} else if (ctx->s3_incarnation == 0) {
+		publish = 1;
+	}
+
+	if (publish != 0) {
+		memset(&ctx->inc_doc, 0, sizeof(ctx->inc_doc));
+		ctx->inc_doc.incarnation = publish;
+		spdk_uuid_copy(&ctx->inc_doc.lvs_uuid, &sb->lvs_uuid);
+		if (ctx->adopt_incarnation) {
+			ctx->inc_doc.has_takeover      = true;
+			ctx->inc_doc.takeover_ckpt_gen = ctx->takeover_ckpt_gen;
+			ctx->inc_doc.takeover_ckpt_lsn = ctx->takeover_ckpt_lsn;
+		}
+		ctx->s3_incarnation = publish;
+		s3_incarnation_put_info(lvs->client, lvs->name, &ctx->inc_doc,
+					lvs_attach_incarnation_published, ctx);
+		return;
+	}
+
+	/* Can only be "S3 has one, the disk has none": a real mismatch was
+	 * refused before the lvstore was claimed. */
+	if (ctx->local_incarnation != ctx->s3_incarnation) {
+		s3_local_dev_set_incarnation(lvs->local_dev, &sb->lvs_uuid,
+					     ctx->s3_incarnation,
+					     lvs_attach_incarnation_stamped,
+					     ctx);
+		return;
+	}
+
+	lvs_attach_open_journal(ctx);
+}
+
+/* ==========================================================================
+ * The adopt check
+ *
+ * adopt_incarnation hands a takeover back. That has a defined result only while
+ * the generation that took over has not changed S3: then S3 is what this disk
+ * last saw, its own tail goes on top, and nothing has to be discarded -- the
+ * attach that follows is an ordinary one. Once that generation has written a
+ * checkpoint or extended the segment chain, the two histories have diverged in
+ * the one place there is only one copy of, and no attach can produce "this
+ * disk's lvstore" any more. Refused then, with what changed.
+ *
+ * Checked with the lvstore claimed, so that the generation being handed back
+ * cannot move S3 between the check and the publish -- as far as the owner
+ * marker can promise that, which with force=true is "if it is really gone".
+ * ========================================================================== */
+
+static void
+lvs_adopt_refuse(struct lvs_setup_ctx *ctx, const char *what)
+{
+	SPDK_ERRLOG("lvstore '%s': adopt_incarnation=true refused: %s. "
+		    "Generation %" PRIu64 " has changed S3 since it took over "
+		    "from this disk, so S3 no longer holds what this disk "
+		    "builds on and the two cannot be combined. Keep generation %"
+		    PRIu64 ", and rebuild this disk from S3 if it is to serve "
+		    "again\n", ctx->lvs->name, what, ctx->s3_incarnation,
+		    ctx->s3_incarnation);
+	lvs_setup_fail(ctx, -ESTALE);
+}
+
+static void
+lvs_adopt_chain_checked(void *cb_arg, bool found, uint64_t first,
+			uint64_t last, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	char what[128];
+
+	if (status != 0) {
+		SPDK_ERRLOG("lvstore '%s': cannot list the journal segments to "
+			    "check the adopt (%s). Refusing\n", ctx->lvs->name,
+			    spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+	if (found) {
+		snprintf(what, sizeof(what), "a segment holding LSN %" PRIu64
+			 "-%" PRIu64 " extends the chain past LSN %" PRIu64,
+			 first, last, ctx->inc_doc.takeover_s3_lsn);
+		lvs_adopt_refuse(ctx, what);
+		return;
+	}
+
+	SPDK_WARNLOG("lvstore '%s': S3 still holds what it did when generation "
+		     "%" PRIu64 " took over; adopting this disk (generation %"
+		     PRIu64 ") as generation %" PRIu64 ". Whatever generation %"
+		     PRIu64 " wrote that never reached S3 is not carried over\n",
+		     ctx->lvs->name, ctx->s3_incarnation, ctx->local_incarnation,
+		     ctx->s3_incarnation + 1, ctx->s3_incarnation);
+	lvs_attach_publish(ctx);
+}
+
+static void
+lvs_adopt_ckpt_probed(void *cb_arg, const struct s3_ckpt_info *info,
+		      int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	const struct s3_incarnation_info *doc = &ctx->inc_doc;
+	char what[160];
+
+	if (status == -ENOENT) {
+		lvs_adopt_refuse(ctx, "'meta/checkpoint' is gone");
+		return;
+	}
+	if (status != 0) {
+		SPDK_ERRLOG("lvstore '%s': cannot read the checkpoint header to "
+			    "check the adopt (%s). Refusing\n", ctx->lvs->name,
+			    spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+	if (info->gen != doc->takeover_ckpt_gen ||
+	    info->checkpoint_lsn != doc->takeover_ckpt_lsn) {
+		snprintf(what, sizeof(what), "the checkpoint is gen %" PRIu64
+			 " at LSN %" PRIu64 ", not gen %" PRIu64 " at LSN %"
+			 PRIu64 " as at the takeover", info->gen,
+			 info->checkpoint_lsn, doc->takeover_ckpt_gen,
+			 doc->takeover_ckpt_lsn);
+		lvs_adopt_refuse(ctx, what);
+		return;
+	}
+	ctx->takeover_ckpt_gen = info->gen;
+	ctx->takeover_ckpt_lsn = info->checkpoint_lsn;
+
+	if (!doc->has_takeover_s3_lsn) {
+		/* The chain end is recorded before that generation ships or
+		 * checkpoints anything, by whichever of its attaches gets that
+		 * far first. Not recorded means none did: there is no segment
+		 * of it to look for. */
+		lvs_adopt_chain_checked(ctx, false, 0, 0, 0);
+		return;
+	}
+	s3_jship_find_extension(ctx->lvs->client, ctx->lvs->name,
+				doc->takeover_s3_lsn, lvs_adopt_chain_checked, ctx);
+}
+
+/* Re-read meta/incarnation under the owner lock before checking the adopt
+ * baseline. Between lvs_incarnation_checked() and s3_owner_acquire(), the
+ * generation being handed back may have recorded takeover_s3_lsn and started
+ * shipping, or another node may have taken over and bumped the generation. */
+static void
+lvs_adopt_incarnation_reread(void *cb_arg,
+			     const struct s3_incarnation_info *info,
+			     int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		SPDK_ERRLOG("lvstore '%s': cannot re-read the generation to "
+			    "check the adopt (%s). Refusing\n",
+			    ctx->lvs->name, spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+	if (info->incarnation != ctx->s3_incarnation) {
+		SPDK_ERRLOG("lvstore '%s': adopt_incarnation=true refused: "
+			    "the current generation changed from %" PRIu64
+			    " to %" PRIu64 " while claiming ownership\n",
+			    ctx->lvs->name, ctx->s3_incarnation,
+			    info->incarnation);
+		lvs_setup_fail(ctx, -ESTALE);
+		return;
+	}
+	if (!info->has_takeover) {
+		SPDK_ERRLOG("lvstore '%s': adopt_incarnation=true refused: "
+			    "generation %" PRIu64 " carries no takeover "
+			    "baseline\n", ctx->lvs->name, info->incarnation);
+		lvs_setup_fail(ctx, -ESTALE);
+		return;
+	}
+
+	ctx->inc_doc = *info;
+	s3_checkpoint_probe(ctx->lvs->client, ctx->lvs->name,
+			    lvs_adopt_ckpt_probed, ctx);
+}
+
+/* Everything the attach chain does after it owns the lvstore. */
+static void
+lvs_attach_after_owner(struct lvs_setup_ctx *ctx)
+{
+	if (ctx->adopt_incarnation) {
+		s3_incarnation_get(ctx->lvs->client, ctx->lvs->name,
+				   lvs_adopt_incarnation_reread, ctx);
+		return;
+	}
+	lvs_attach_publish(ctx);
+}
+
+/* ==========================================================================
+ * Taking the lvstore over (rebuild_from_s3)
+ *
+ * The bump is what retires the disk this lvstore is being taken away from, and
+ * it has to land *before* the replacement device is formatted: from the moment
+ * this node starts writing, the old disk must already be refused. A failure is
+ * therefore fatal, unlike every other write in this section -- a rebuild that
+ * silently left the old disk attachable would reintroduce the split the whole
+ * mechanism exists to prevent.
+ * ========================================================================== */
+
+static void
+lvs_rebuild_incarnation_published(void *cb_arg, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		SPDK_ERRLOG("lvstore '%s': could not publish generation %" PRIu64
+			    " (%s). Refusing to rebuild: without it the disk this "
+			    "lvstore is being taken over from stays attachable, "
+			    "and whichever of the two is started later would "
+			    "overwrite the other\n", ctx->lvs->name,
+			    ctx->s3_incarnation, spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+
+	lvs_rebuild_format(ctx);
+}
+
+static void
+lvs_rebuild_incarnation_read(void *cb_arg,
+			     const struct s3_incarnation_info *info, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+
+	if (status == -ENOENT) {
+		/* Pre-upgrade lvstore: this takeover is the first one that can be
+		 * recorded. The disk being superseded carries no generation
+		 * either, so it is not fenced by this -- it will be adopted as
+		 * generation 1 if it attaches first. Stated in the log rather
+		 * than hidden, because it is the one case where the rebuild does
+		 * not actually retire the old disk. */
+		SPDK_WARNLOG("lvstore '%s': no generation recorded in S3, so the "
+			     "disk this lvstore is being taken over from cannot "
+			     "be fenced by this rebuild. Make sure that node "
+			     "stays down, or that its disk is wiped, before it "
+			     "is started again\n", lvs->name);
+		ctx->s3_incarnation = 1;
+	} else if (status != 0) {
+		SPDK_ERRLOG("lvstore '%s': cannot read the current generation "
+			    "(%s), so a rebuild cannot retire the disk it takes "
+			    "over from. Refusing\n",
+			    lvs->name, spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	} else {
+		ctx->s3_incarnation = info->incarnation + 1;
+		SPDK_NOTICELOG("lvstore '%s': taking over generation %" PRIu64
+			       " as generation %" PRIu64 "\n", lvs->name,
+			       info->incarnation, ctx->s3_incarnation);
+	}
+
+	/* The baseline that lets the disk being retired here be adopted back,
+	 * for as long as this generation leaves S3 alone -- see the adopt check.
+	 * The chain end follows once the segment replay has found it. */
+	memset(&ctx->inc_doc, 0, sizeof(ctx->inc_doc));
+	ctx->inc_doc.incarnation       = ctx->s3_incarnation;
+	spdk_uuid_copy(&ctx->inc_doc.lvs_uuid, &ctx->expect_uuid);
+	ctx->inc_doc.has_takeover      = true;
+	ctx->inc_doc.takeover_ckpt_gen = ctx->takeover_ckpt_gen;
+	ctx->inc_doc.takeover_ckpt_lsn = ctx->takeover_ckpt_lsn;
+
+	s3_incarnation_put_info(lvs->client, lvs->name, &ctx->inc_doc,
+				lvs_rebuild_incarnation_published, ctx);
+}
+
+/* Build the format options from ctx. One place, so that the dry run before the
+ * publish and the real format after it cannot disagree. */
+static void
+lvs_rebuild_format_opts(const struct lvs_setup_ctx *ctx,
+			struct s3_local_dev_format_opts *fopts)
+{
+	memset(fopts, 0, sizeof(*fopts));
+	fopts->wal_bdev_name   = ctx->wal_bdev_name;
+	fopts->cache_bdev_name = ctx->cache_bdev_name;
+	fopts->lvs_name        = ctx->lvs->name;
+	fopts->capacity_bytes  = ctx->opts.capacity_bytes;
+	fopts->chunk_size      = ctx->opts.chunk_size;
+	fopts->journal_size    = ctx->journal_size;
+	fopts->wal_size        = ctx->wal_size;
+}
+
+/* Everything that can refuse a rebuild without writing anything, checked before
+ * the generation is published.
+ *
+ * The publish retires the disk this rebuild takes over from, on the spot; a
+ * rebuild that fails after it leaves that disk retired and this device not yet
+ * a replacement. adopt_incarnation can undo that (s3_incarnation.h), but it is
+ * better not to need it: a missing or undersized device, or a write-back ring
+ * that cannot be discarded, is known before anything is committed.
+ *
+ * What is left after the publish is what cannot be checked without doing it --
+ * the device failing the writes themselves. */
+static int
+lvs_rebuild_precheck(struct lvs_setup_ctx *ctx)
+{
+	struct s3_local_dev_format_opts fopts;
+	int rc;
+
+	lvs_rebuild_format_opts(ctx, &fopts);
+	rc = s3_local_dev_format_check(&fopts);
+	if (rc != 0) {
+		SPDK_ERRLOG("lvstore '%s': cannot rebuild onto '%s' (%s). Nothing "
+			    "has been published or written; the current "
+			    "generation is unchanged\n", ctx->lvs->name,
+			    ctx->wal_bdev_name, spdk_strerror(-rc));
+		return rc;
+	}
+
+	if (ctx->discard_writeback) {
+		/* No uuid in the checkpoint means there is nothing to match the
+		 * ring against, and the ring is matched on purpose: the operator
+		 * authorised throwing away *this* lvstore's unflushed writes,
+		 * not those of whatever lvstore last used the name. Refusing
+		 * keeps the flag from degrading into "unlink whatever ring has
+		 * this name" on exactly the buckets where identity is least
+		 * certain. */
+		if (spdk_uuid_is_null(&ctx->expect_uuid)) {
+			SPDK_ERRLOG("lvstore '%s': discard_writeback=true, but "
+				    "the checkpoint in S3 records no lvstore "
+				    "uuid, so the write-back ring cannot be "
+				    "confirmed to belong to this lvstore. "
+				    "Refusing rather than unlinking a ring on "
+				    "the strength of its name alone\n",
+				    ctx->lvs->name);
+			return -ESTALE;
+		}
+		rc = s3_writeback_discard_check(ctx->lvs->name,
+						ctx->expect_uuid.u.raw);
+		if (rc != 0 && rc != -ENOENT) {
+			SPDK_ERRLOG("lvstore '%s': discard_writeback=true, but "
+				    "the write-back ring could not be discarded "
+				    "(%s)\n", ctx->lvs->name, spdk_strerror(-rc));
+			if (rc == -EXDEV) {
+				SPDK_ERRLOG("lvstore '%s': the ring is not bound "
+					    "to this lvstore's uuid -- it "
+					    "belongs to a different lvstore of "
+					    "the same name, or to a run that "
+					    "died before binding it. Those are "
+					    "not the writes you authorised "
+					    "discarding, so the rebuild stops "
+					    "here\n", ctx->lvs->name);
+			}
+			return rc;
+		}
+	}
+	return 0;
+}
+
+static void lvs_rebuild_probe_done(void *cb_arg,
+				   const struct s3_ckpt_info *info, int status);
+
+/* Everything the rebuild chain does after it owns the lvstore.
+ *
+ * The checkpoint is probed here rather than before s3_owner_acquire(): probing
+ * while another holder can still checkpoint would record a stale
+ * takeover_ckpt_gen / takeover_ckpt_lsn baseline in meta/incarnation. */
+static void
+lvs_rebuild_after_owner(struct lvs_setup_ctx *ctx)
+{
+	s3_checkpoint_probe(ctx->lvs->client, ctx->lvs->name,
+			    lvs_rebuild_probe_done, ctx);
+}
+
+/* ==========================================================================
+ * The tail, shared by create and rebuild
+ *
+ * Reached with blobstore loaded, which is the first point at which the real
+ * lvstore uuid is known -- so this is where a disk gets its generation record,
+ * uuid included.
+ *
+ * Create is the one chain that publishes from here instead of before touching
+ * the device. It can: a brand new lvstore has no disk anywhere that a bump
+ * could retire, so rule 2 of the gate has nothing to protect. Reading before
+ * writing still matters, because a force-create over a prefix that is in use
+ * must not reset the counter and un-retire disks of the lvstore it is
+ * replacing.
+ * ========================================================================== */
+
+static void
+lvs_setup_incarnation_stamped(void *cb_arg, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		SPDK_WARNLOG("lvstore '%s': could not record generation %" PRIu64
+			     " on the local device (%s). The lvstore is usable; "
+			     "the next attach reads the value from S3 and stamps "
+			     "it again\n", ctx->lvs->name, ctx->s3_incarnation,
+			     spdk_strerror(-status));
+	}
+
+	ctx->status = 0;
+	lvs_setup_report(ctx);
+}
+
+static void
+lvs_setup_incarnation_published(void *cb_arg, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+
+	if (status != 0) {
+		/* Same trade as on the attach path: the lvstore is created and
+		 * its lvols are up, so this is reported and not unwound. */
+		SPDK_WARNLOG("lvstore '%s': could not record a generation in S3 "
+			     "(%s); it will be established on a later attach\n",
+			     lvs->name, spdk_strerror(-status));
+		ctx->status = 0;
+		lvs_setup_report(ctx);
+		return;
+	}
+
+	s3_local_dev_set_incarnation(lvs->local_dev, &lvs->lvs->uuid,
+				     ctx->s3_incarnation,
+				     lvs_setup_incarnation_stamped, ctx);
+}
+
+static void
+lvs_setup_incarnation_read(void *cb_arg, const struct s3_incarnation_info *info,
+			   int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+
+	if (status == -ENOENT) {
+		ctx->s3_incarnation = 1;
+	} else if (status != 0) {
+		SPDK_WARNLOG("lvstore '%s': could not read the generation "
+			     "counter (%s); leaving it unset rather than "
+			     "overwriting a value that may exist\n",
+			     lvs->name, spdk_strerror(-status));
+		ctx->status = 0;
+		lvs_setup_report(ctx);
+		return;
+	} else {
+		/* Something already counted under this name. Only reachable with
+		 * force=true, which skipped the prefix-in-use check. Continue
+		 * from it instead of resetting to 1, so the disks of whatever was
+		 * here stay retired. */
+		SPDK_WARNLOG("lvstore '%s': the prefix already carried generation "
+			     "%" PRIu64 "; the new lvstore continues from %" PRIu64
+			     " so that disks of the old one stay retired\n",
+			     lvs->name, info->incarnation, info->incarnation + 1);
+		ctx->s3_incarnation = info->incarnation + 1;
+	}
+
+	{
+		struct s3_incarnation_info put = {
+			.incarnation = ctx->s3_incarnation,
+		};
+
+		spdk_uuid_copy(&put.lvs_uuid, &lvs->lvs->uuid);
+		s3_incarnation_put_info(lvs->client, lvs->name, &put,
+					lvs_setup_incarnation_published, ctx);
+	}
+}
+
+static void
+lvs_setup_finish_incarnation(struct lvs_setup_ctx *ctx)
+{
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+
+	if (!lvs->local_dev) {
+		/* Direct-to-S3 mode: nowhere to stamp, and nothing that a stale
+		 * disk could be. */
+		ctx->status = 0;
+		lvs_setup_report(ctx);
+		return;
+	}
+
+	if (!ctx->attaching) {
+		s3_incarnation_get(lvs->client, lvs->name,
+				   lvs_setup_incarnation_read, ctx);
+		return;
+	}
+
+	/* Attach and rebuild have already published; the disk may still be
+	 * missing the record -- always so after a rebuild, which formatted it. */
+	if (ctx->s3_incarnation != 0 &&
+	    ctx->local_incarnation != ctx->s3_incarnation) {
+		s3_local_dev_set_incarnation(lvs->local_dev, &lvs->lvs->uuid,
+					     ctx->s3_incarnation,
+					     lvs_setup_incarnation_stamped, ctx);
+		return;
+	}
+
+	ctx->status = 0;
+	lvs_setup_report(ctx);
+}
+
 /* The lvstore is ours (or it is not, and we stop here).
  *
  * Shared by both chains, which is why it dispatches on ctx->attaching: the check
@@ -1496,7 +2612,9 @@ lvs_setup_owner_acquired(void *cb_arg, const struct s3_owner_info *owner,
 	ctx->lvs->owner_identity = *owner;
 	ctx->lvs->owner_held = true;
 
-	if (ctx->attaching) {
+	if (ctx->rebuilding) {
+		lvs_rebuild_after_owner(ctx);
+	} else if (ctx->attaching) {
 		lvs_attach_after_owner(ctx);
 	} else {
 		lvs_create_prefix_check(ctx);
@@ -1605,22 +2723,28 @@ s3lvol_lvstore_create(const struct s3_lvs_opts *opts,
  * === Identity checking, and what it cannot cover ===
  *
  * Pairing the wrong local device with an lvstore is destructive: replay would
- * write another lvstore's data into this one. Two checks:
+ * write another lvstore's data into this one. Four checks, in the order they
+ * run:
  *
- *   1. lvs_name, compared right after s3_local_dev_open, i.e. *before* any
- *      replay. This catches the plausible operator error (pointing attach at a
- *      leftover image from a different lvstore) at zero cost.
- *   2. lvs_uuid, compared once spdk_lvs_load_ext() has run -- the uuid only
- *      exists inside blobstore, so it cannot be checked earlier. This catches
- *      the case the name misses: the lvstore was destroyed and recreated under
- *      the same name while this disk was kept.
+ *   1. lvs_name, compared right after s3_local_dev_open. This catches the
+ *      plausible operator error (pointing attach at a leftover image from a
+ *      different lvstore) at zero cost.
+ *   2. lvs_uuid against the one in `<lvs>/meta/incarnation`, in
+ *      lvs_incarnation_checked(). Best effort -- either side may predate its own
+ *      uuid being known -- but when both have a real value this catches "same
+ *      name, different lvstore" *before* anything is replayed.
+ *   3. the generation, in the same place. Same lvstore, same uuid, but a copy
+ *      that has been superseded; see the incarnation gate.
+ *   4. lvs_uuid again, once spdk_lvs_load_ext() has run, against the uuid in
+ *      blobstore's own metadata. This is the unconditional one: it needs no
+ *      metadata in S3 and so cannot be skipped by anything.
  *
- * The second check is therefore *late*: by the time it fires, the WAL has been
- * replayed into the overlay and the flusher may already have uploaded some of
- * it. Closing that window needs identity metadata in S3 that can be read before
- * blobstore is loaded (the meta/owner object is the natural place), which does
- * not exist yet. Until then a uuid mismatch is reported as a failed attach with
- * a loud log, not as silent tolerance.
+ * Check 4 is *late*: by the time it fires, the WAL has been replayed into the
+ * overlay and the flusher may already have uploaded some of it. Checks 2 and 3
+ * exist to make reaching it unlikely, and they are what the attach path was
+ * missing -- but they read objects in S3, so an lvstore whose bucket predates
+ * them has only 1 and 4. A uuid mismatch at 4 is reported as a failed attach
+ * with a loud log, not as silent tolerance.
  * ========================================================================== */
 
 /* Everything that had to be opened has been. Finish the attach. */
@@ -1643,10 +2767,31 @@ lvs_attach_lvols_done(struct lvs_setup_ctx *ctx)
 		       ctx->lvols_failed ? " (some could not be opened or "
 		       "registered)" : "");
 
-	if (spdk_uuid_is_null(&ctx->expect_uuid) && lvs->local_dev) {
-		/* Repair the pairing record left incomplete by an interrupted
-		 * create, so the next attach gets the stronger check. Failure is
-		 * not fatal for the same reason it is not on the create path. */
+	/* Stamp the uuid onto the local device when it is not already there.
+	 *
+	 * Two ways to arrive with it missing. An interrupted create formatted the
+	 * disk but never got as far as writing the uuid back, and expect_uuid is
+	 * then all-zeroes because that is what was read off the disk. A rebuild
+	 * formatted the disk moments ago -- s3_local_dev_format() has no uuid
+	 * parameter, since on the create path blobstore has not generated one yet
+	 * -- and there expect_uuid is the checkpoint's and has just been verified
+	 * against blobstore's, so the value is known to be right.
+	 *
+	 * Either way the next ordinary attach of this pair gets the strong
+	 * identity check instead of the degraded "unknown, do not check". Failure
+	 * is not fatal, for the same reason it is not on the create path. */
+	if (lvs->jship && spdk_uuid_is_null(&ctx->expect_uuid)) {
+		int rc = s3_jship_set_lvs_uuid(lvs->jship, &lvs->lvs->uuid);
+
+		if (rc != 0) {
+			SPDK_WARNLOG("lvstore '%s': could not stamp the "
+				     "lvstore uuid into its journal segments: "
+				     "%s\n", lvs->name, spdk_strerror(-rc));
+		}
+	}
+
+	if (lvs->local_dev &&
+	    (spdk_uuid_is_null(&ctx->expect_uuid) || ctx->rebuilding)) {
 		s3_local_dev_set_lvs_uuid(lvs->local_dev, &lvs->lvs->uuid,
 					  lvs_create_uuid_recorded, ctx);
 		return;
@@ -2229,6 +3374,84 @@ lvs_attach_wal_replayed(void *cb_arg, int status)
 				   lvs_attach_writeback_recovered, ctx);
 }
 
+static void lvs_attach_start_shipping(struct lvs_setup_ctx *ctx);
+
+/* ==========================================================================
+ * Completing the takeover baseline
+ *
+ * A generation that took the lvstore over (rebuild, adopt) published the
+ * checkpoint it found, but not where the segment chain ended: that takes the
+ * segment replay. It is recorded here, after the replay and before the first
+ * thing this generation could change in S3 -- shipping a segment, or a
+ * checkpoint, which is held until lvs_attach_start_shipping(). A later attach of
+ * the same generation that finds it still missing (the first one failed in
+ * between) records it at the same point, from the same chain.
+ *
+ * Failure is fatal. Shipping without it would leave a baseline that claims this
+ * generation has shipped nothing, and an adopt would believe it.
+ *
+ * The document is read back first rather than overwritten from memory: if
+ * another node has taken over since this run read it, writing this run's
+ * generation back would un-retire this disk and retire theirs.
+ * ========================================================================== */
+
+static void
+lvs_attach_chain_end_recorded(void *cb_arg, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		SPDK_ERRLOG("lvstore '%s': could not record where the segment "
+			    "chain ended at the takeover (%s). Refusing to start "
+			    "shipping without it\n", ctx->lvs->name,
+			    spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+	lvs_attach_start_shipping(ctx);
+}
+
+static void
+lvs_attach_chain_end_reread(void *cb_arg, const struct s3_incarnation_info *info,
+			    int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	struct s3_incarnation_info doc;
+
+	if (status != 0) {
+		SPDK_ERRLOG("lvstore '%s': cannot re-read the generation before "
+			    "recording the chain end (%s). Refusing\n",
+			    ctx->lvs->name, spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+	if (info->incarnation != ctx->s3_incarnation) {
+		SPDK_ERRLOG("lvstore '%s': the current generation changed from %"
+			    PRIu64 " to %" PRIu64 " while this attach was "
+			    "running -- another node has taken the lvstore over. "
+			    "Refusing\n", ctx->lvs->name, ctx->s3_incarnation,
+			    info->incarnation);
+		lvs_setup_fail(ctx, -ESTALE);
+		return;
+	}
+	if (!info->has_takeover || info->has_takeover_s3_lsn) {
+		/* Nothing (left) to record. */
+		lvs_attach_start_shipping(ctx);
+		return;
+	}
+
+	doc = *info;
+	doc.has_takeover_s3_lsn = true;
+	doc.takeover_s3_lsn     = ctx->s3_lsn;
+	SPDK_NOTICELOG("lvstore '%s': generation %" PRIu64 " took over at "
+		       "checkpoint gen %" PRIu64 "; recording the segment chain "
+		       "end, LSN %" PRIu64 ", before shipping anything\n",
+		       ctx->lvs->name, doc.incarnation, doc.takeover_ckpt_gen,
+		       doc.takeover_s3_lsn);
+	s3_incarnation_put_info(ctx->lvs->client, ctx->lvs->name, &doc,
+				lvs_attach_chain_end_recorded, ctx);
+}
+
 static void
 lvs_attach_journal_replayed(void *cb_arg, int status)
 {
@@ -2242,6 +3465,61 @@ lvs_attach_journal_replayed(void *cb_arg, int status)
 		lvs_setup_fail(ctx, status);
 		return;
 	}
+
+	/* Number the journal above anything S3 already holds.
+	 *
+	 * Normally a no-op: the local journal is the origin of every shipped
+	 * record, so its cursor is already at or past the segment chain. On a
+	 * rebuild it is the opposite -- the journal was formatted moments ago
+	 * and starts at 1, while the chain can reach far higher. Reusing those
+	 * LSNs would have the next segment claim a range whose records are a
+	 * different history, and a later reader cannot tell the two apart.
+	 *
+	 * Before s3_jship_start(), which samples the cursor below. */
+	if (ctx->s3_lsn > 0) {
+		rc = s3_journal_seed_lsn(lvs->journal, ctx->s3_lsn);
+		if (rc != 0) {
+			SPDK_ERRLOG("lvstore '%s': could not seed the journal "
+				    "past the LSN S3 holds (%" PRIu64 "): %s\n",
+				    lvs->name, ctx->s3_lsn, spdk_strerror(-rc));
+			lvs_setup_fail(ctx, rc);
+			return;
+		}
+	}
+
+	if (ctx->s3_incarnation != 0 &&
+	    ctx->inc_doc.incarnation == ctx->s3_incarnation &&
+	    ctx->inc_doc.has_takeover && !ctx->inc_doc.has_takeover_s3_lsn) {
+		s3_incarnation_get(lvs->client, lvs->name,
+				   lvs_attach_chain_end_reread, ctx);
+		return;
+	}
+
+	lvs_attach_start_shipping(ctx);
+}
+
+static void
+lvs_attach_start_shipping(struct lvs_setup_ctx *ctx)
+{
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+	int rc;
+
+	/* Both replays are done, so what the local journal holds above S3 is
+	 * known and has been handed to the shipper. Start it before the WAL
+	 * replay, whose entries produce journal records of their own. */
+	if (lvs->jship) {
+		rc = s3_jship_start(lvs->jship,
+				    s3_journal_get_last_lsn(lvs->journal));
+		if (rc != 0) {
+			SPDK_ERRLOG("Failed to start journal shipping for '%s': "
+				    "%s\n", lvs->name, spdk_strerror(-rc));
+			lvs_setup_fail(ctx, rc);
+			return;
+		}
+	}
+
+	/* Checkpoints stay held until lvs_setup_report(), after blobstore loads
+	 * and any block-0 uuid/incarnation writes finish. */
 
 	/* From here on the bs_dev owns closing the WAL. It also has to happen
 	 * before the replay below: replayed entries go into the overlay, which
@@ -2264,6 +3542,7 @@ lvs_attach_journal_replayed(void *cb_arg, int status)
 
 static void lvs_attach_checkpoint_loaded(void *cb_arg, uint64_t lsn,
 					 uint64_t gen, int status);
+static void lvs_attach_replay_s3_journal(struct lvs_setup_ctx *ctx);
 
 static void
 lvs_attach_wal_opened(void *cb_arg, struct s3_wal *wal, int status)
@@ -2288,6 +3567,11 @@ lvs_attach_wal_opened(void *cb_arg, struct s3_wal *wal, int status)
 		lvs_setup_fail(ctx, rc);
 		return;
 	}
+
+	/* Released in lvs_setup_report(). Until then the map is being rebuilt
+	 * and setup may still write block 0 (lvs_uuid, incarnation); see
+	 * s3_bs_dev_hold_checkpoints(). */
+	s3_bs_dev_hold_checkpoints(lvs->bs_dev, true);
 
 	rc = s3_bs_dev_attach_journal(lvs->bs_dev, lvs->journal,
 					      lvs->local_dev);
@@ -2370,17 +3654,102 @@ lvs_attach_checkpoint_loaded(void *cb_arg, uint64_t lsn, uint64_t gen,
 			       "value\n", lvs->name, gen, lsn, ctx->from_lsn);
 	}
 	ctx->from_lsn = lsn;
+	s3_bs_dev_seed_checkpoint(lvs->bs_dev, gen, lsn);
 
-	/* The journal first: it says which S3 objects exist, and the WAL replay
-	 * then re-applies whatever had not reached them. */
+	lvs_attach_replay_s3_journal(ctx);
+}
+
+/* The journal segments S3 holds above the checkpoint.
+ *
+ * First of the three replays, and it has to be: it is the only one whose source
+ * is not this node, so it establishes what S3 knows before anything local is
+ * allowed to add to it. The local journal replay that follows starts from the
+ * same checkpoint LSN and simply supersedes whatever it has that is newer --
+ * per-chunk LSN ordering in the chunk map makes re-applying the overlap
+ * harmless, and the local disk is a superset of what this node shipped.
+ *
+ * On a node that did *not* write this lvstore last, the S3 chain is the only
+ * source of the recent history, and this is where it comes from.
+ */
+static void
+lvs_attach_s3_journal_replayed(void *cb_arg, uint64_t s3_lsn, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+
+	if (status != 0) {
+		SPDK_ERRLOG("lvstore '%s': replaying the journal segments in S3 "
+			    "failed: %s. Refusing to attach: the chunk map would "
+			    "be missing every mapping those segments hold, and "
+			    "the objects behind them would read as zeroes\n",
+			    lvs->name, spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+
+	if (s3_lsn > ctx->from_lsn) {
+		SPDK_NOTICELOG("lvstore '%s': S3 covers the chunk map up to LSN %"
+			       PRIu64 ", %" PRIu64 " beyond the checkpoint\n",
+			       lvs->name, s3_lsn, s3_lsn - ctx->from_lsn);
+	}
+	/* Kept for lvs_attach_journal_replayed(), which has to number the local
+	 * journal above this before the shipper samples its cursor. */
+	ctx->s3_lsn = s3_lsn;
+
+	/* The local journal next: it says which S3 objects exist, and the WAL
+	 * replay then re-applies whatever had not reached them. */
 	s3_journal_replay(lvs->journal, ctx->from_lsn,
 			  (s3_journal_apply_cb)s3_bs_dev_journal_apply,
 			  lvs->bs_dev, lvs_attach_journal_replayed, ctx);
 }
 
-/* Everything the attach chain does after it owns the lvstore. */
+static int
+lvs_attach_bs_dev_apply(void *cb_arg, const struct s3_journal_record *rec)
+{
+	return s3_bs_dev_journal_apply(cb_arg, rec);
+}
+
 static void
-lvs_attach_after_owner(struct lvs_setup_ctx *ctx)
+lvs_attach_replay_s3_journal(struct lvs_setup_ctx *ctx)
+{
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+	int rc;
+
+	/* A rebuild created the shipper already, right after formatting the
+	 * journal (lvs_rebuild_journal_done()); creating another would leak it. */
+	if (!lvs->jship) {
+		rc = lvs_jship_create(lvs, &ctx->expect_uuid);
+		if (rc != 0) {
+			lvs_setup_fail(ctx, rc);
+			return;
+		}
+	}
+	if (!lvs->jship) {
+		/* Direct-to-S3 mode. */
+		lvs_attach_s3_journal_replayed(ctx, ctx->from_lsn, 0);
+		return;
+	}
+
+	/* Attached before the replay so that the local journal replay can hand
+	 * its records straight over for shipping -- and so that no superseded
+	 * object is deleted from the first write onwards. */
+	rc = s3_bs_dev_attach_jship(lvs->bs_dev, lvs->jship);
+	if (rc != 0) {
+		SPDK_ERRLOG("lvstore '%s': could not attach the journal shipper: "
+			    "%s\n", lvs->name, spdk_strerror(-rc));
+		lvs_setup_fail(ctx, rc);
+		return;
+	}
+
+	s3_jship_replay(lvs->jship, ctx->from_lsn, lvs_attach_bs_dev_apply,
+			lvs->bs_dev, lvs_attach_s3_journal_replayed, ctx);
+}
+
+/* The attach chain proper, once the lvstore is owned and the generations agree.
+ * Split from lvs_attach_after_owner() because that step may have to write to S3
+ * and to the disk first; see the incarnation gate. */
+static void
+lvs_attach_open_journal(struct lvs_setup_ctx *ctx)
 {
 	struct s3lvol_lvstore *lvs = ctx->lvs;
 	int rc;
@@ -2402,6 +3771,7 @@ lvs_attach_local_dev_opened(void *cb_arg, struct s3_local_dev *dev, int status)
 	struct lvs_setup_ctx *ctx = cb_arg;
 	struct s3lvol_lvstore *lvs = ctx->lvs;
 	const struct s3_super_block *sb;
+	int rc;
 
 	if (status != 0) {
 		SPDK_ERRLOG("Failed to open the local device '%s': %d\n",
@@ -2441,13 +3811,269 @@ lvs_attach_local_dev_opened(void *cb_arg, struct s3_local_dev *dev, int status)
 	ctx->from_lsn            = sb->checkpoint_lsn;
 	spdk_uuid_copy(&ctx->expect_uuid, &sb->lvs_uuid);
 
-	/* Claim the lvstore now: after the local device has been read, because the
-	 * marker records which lvstore uuid we think we are attaching, but *before*
-	 * the WAL is attached and the flusher starts uploading. Anything later
-	 * would mean a second owner had already written to S3 by the time it was
-	 * told it was not the owner. */
-	s3_owner_acquire(lvs->client, lvs->name, &sb->lvs_uuid, ctx->force,
-			 lvs_setup_owner_acquired, ctx);
+	/* Which generation of the lvstore this disk is. -ENOENT means it does not
+	 * say, which is both what a pre-upgrade disk looks like and what a disk
+	 * looks like between a rebuild's publish and its stamp; either way the
+	 * value comes from S3 below. A damaged record is different: it may
+	 * have said this disk was superseded, so it is not read as "none". */
+	rc = s3_local_dev_get_incarnation(dev, NULL, &ctx->local_incarnation);
+	if (rc == -ENOENT) {
+		ctx->local_incarnation = 0;
+	} else if (rc != 0) {
+		SPDK_ERRLOG("lvstore '%s': the generation record on '%s' is "
+			    "damaged (%s), so whether this disk is still the "
+			    "current one cannot be told. Refusing to attach. If "
+			    "this node is to serve the lvstore, rebuild it from S3 "
+			    "(rebuild_from_s3=true), which formats the device\n",
+			    lvs->name, ctx->wal_bdev_name, spdk_strerror(-rc));
+		lvs_setup_fail(ctx, rc);
+		return;
+	}
+
+	/* And what the bucket says the current generation is. The comparison --
+	 * and the refusal -- happen there, before the lvstore is claimed and
+	 * before anything is written: a disk that has been superseded must not
+	 * get as far as replaying its log. */
+	s3_incarnation_get(lvs->client, lvs->name, lvs_incarnation_checked, ctx);
+}
+
+/* ==========================================================================
+ * Rebuild -- attach onto a local device that does not hold this lvstore
+ *
+ * The case this exists for is a replacement node: the bucket is intact, the
+ * disk that held the journal is not. A normal attach cannot do it, because
+ * everything it needs to start is on that disk -- the geometry, the checkpoint
+ * LSN and the identity all come out of the local super block.
+ *
+ * So this chain formats a local device from what S3 says instead, and gets the
+ * chunk map from the snapshot plus the shipped segment chain:
+ *
+ *   s3_writeback_cleanup .... at the entry point, before anything is claimed:
+ *                             refuse while this node still holds unflushed
+ *                             write-back records (see below)
+ *   -> s3_owner_acquire
+ *   -> s3_checkpoint_probe .. chunk_size, lvs_uuid and the checkpoint LSN
+ *   -> s3_incarnation_put ... retires the disk being taken over from, and must
+ *                             land before this node writes anything
+ *   -> s3_local_dev_format .. capacity from the RPC, the rest from the probe
+ *   -> s3_journal_create
+ *   -> s3_wal_create
+ *   -> [the attach chain, from lvs_attach_wal_opened() onwards]
+ *
+ * === The write-back ring is not on the device this formats ===
+ *
+ * A rebuild says the local device is not the authority, and formatting it says
+ * so in the strongest terms. The shared write-back ring, however, lives in
+ * shared memory rather than on that device, and it survives the process that
+ * crashed. Nothing downstream turns it away: it carries no generation for the
+ * incarnation gate to compare, and the rebuilt lvstore keeps the uuid the ring
+ * was bound to, so the write-back layer's own -EXDEV check sees a match.
+ * Records left in it are therefore recovered into the rebuilt lvstore as though
+ * S3 had held them all along -- writes that the caller has already declared
+ * non-authoritative, reappearing through the one door the rebuild does not
+ * close.
+ *
+ * Hence the entry check, which mirrors what create has always done. It matters
+ * most on the same node (a replacement node has no ring), which is exactly the
+ * case an operator reaches for after a crash.
+ *
+ * It then rejoins the attach chain unchanged, which is what makes the two
+ * comparable: the same checkpoint load, the same segment replay, the same
+ * blobstore load. The local replays it also runs are no-ops against a journal
+ * and a WAL that were formatted seconds earlier, and letting them run is
+ * cheaper than another mode flag through five callbacks.
+ *
+ * === What this cannot check, and what that costs ===
+ *
+ * A normal attach refuses a local device whose super block names a different
+ * lvstore, which catches the plausible operator error of pointing attach at the
+ * wrong disk. Here there is no super block to disagree with, so that check does
+ * not exist -- the name in the RPC is taken at face value and whatever was on
+ * the device is overwritten.
+ *
+ * The identity check that *does* survive is the strong one: the checkpoint
+ * header names an lvs_uuid, it is carried in ctx->expect_uuid, and
+ * s3lvol_lvs_load_cb() compares it against the uuid in blobstore's own
+ * metadata once the load completes. A prefix whose checkpoint and blobstore
+ * disagree is refused there. What is lost is only the cheap early version of
+ * it, so a mistake costs a formatted device and a failed load rather than
+ * being caught before anything is touched.
+ *
+ * === capacity_bytes has to come from the caller ===
+ *
+ * It is the one field with no copy in S3 (the checkpoint header carries
+ * chunk_size and the uuid, but not this), so the RPC must supply it. Supplying
+ * it wrong is not silent: too small and the first out-of-range chunk_index in
+ * the snapshot fails the replay with -ERANGE, too large and blobstore still
+ * uses the size recorded in its own super block, which this cannot alter. An
+ * upper bound is therefore safe, and a wrong guess is loud.
+ * ========================================================================== */
+
+static void
+lvs_rebuild_wal_created(void *cb_arg, struct s3_wal *wal, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		SPDK_ERRLOG("Failed to format the WAL on '%s': %d\n",
+			    ctx->wal_bdev_name, status);
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+
+	/* Authorised at the entry point, checked before the publish
+	 * (lvs_rebuild_precheck()), carried out only now: the device is
+	 * formatted, journal and WAL are in place, and nothing left in this
+	 * chain needs the ring. Discarding it earlier would let a format that
+	 * fails take the ring with it -- the unflushed writes gone, and no
+	 * rebuilt device to show for it.
+	 *
+	 * Matched against the checkpoint's uuid like the check was, so a ring
+	 * that changed hands in between is still refused. Failure is fatal for
+	 * the same reason the check is: the attach chain opens the ring next,
+	 * and a non-empty one would be replayed into a map it does not
+	 * belong to. */
+	if (ctx->discard_writeback) {
+		int rc = s3_writeback_discard(ctx->lvs->name,
+					      ctx->expect_uuid.u.raw);
+
+		if (rc != 0 && rc != -ENOENT) {
+			SPDK_ERRLOG("lvstore '%s': discard_writeback=true, but "
+				    "the write-back ring could not be discarded "
+				    "after the format (%s); it passed the same "
+				    "check moments ago, so something else has "
+				    "taken it\n", ctx->lvs->name,
+				    spdk_strerror(-rc));
+			/* Handed over so the unwind closes it. */
+			ctx->lvs->wal = wal;
+			lvs_setup_fail(ctx, rc);
+			return;
+		}
+		SPDK_WARNLOG("lvstore '%s': discarded this node's shared "
+			     "write-back ring. The writes it still held had been "
+			     "acknowledged to the host and never reached S3; they "
+			     "are gone, by request\n", ctx->lvs->name);
+		ctx->discard_writeback = false;
+	}
+
+	/* Straight into the attach chain: its first act is to build the bs_dev
+	 * and load the checkpoint, which is exactly what comes next. */
+	lvs_attach_wal_opened(ctx, wal, 0);
+}
+
+static void
+lvs_rebuild_journal_created(void *cb_arg, struct s3_journal *journal,
+			    int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	int rc;
+
+	if (status != 0) {
+		SPDK_ERRLOG("Failed to format the journal on '%s': %d\n",
+			    ctx->wal_bdev_name, status);
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+
+	ctx->lvs->journal = journal;
+
+	rc = lvs_jship_create(ctx->lvs, &ctx->expect_uuid);
+	if (rc != 0) {
+		lvs_setup_fail(ctx, rc);
+		return;
+	}
+
+	s3_wal_create(ctx->lvs->local_dev, NULL, lvs_rebuild_wal_created, ctx);
+}
+
+static void
+lvs_rebuild_local_dev_done(void *cb_arg, struct s3_local_dev *dev, int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+
+	if (status != 0) {
+		SPDK_ERRLOG("Failed to format the local device '%s': %d\n",
+			    ctx->wal_bdev_name, status);
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+
+	ctx->lvs->local_dev = dev;
+
+	s3_journal_create(dev, lvs_rebuild_journal_created, ctx);
+}
+
+/* The new generation is published, so the disk being taken over is already
+ * refused. Lay the layout down.
+ *
+ * The device and the write-back ring passed lvs_rebuild_precheck() before the
+ * publish; the ring itself is discarded only once the format has succeeded
+ * (lvs_rebuild_wal_created()). */
+static void
+lvs_rebuild_format(struct lvs_setup_ctx *ctx)
+{
+	struct s3_local_dev_format_opts fopts;
+
+	/* No uuid goes in here: s3_local_dev_format() has no such parameter,
+	 * because on the create path blobstore has not generated one yet. The
+	 * super block is therefore written with zeroes there, and the value is
+	 * stamped in at the end of the chain -- by which point it has been
+	 * checked against blobstore's own. See s3lvol_lvs_load_cb(). */
+	lvs_rebuild_format_opts(ctx, &fopts);
+
+	SPDK_NOTICELOG("lvstore '%s': formatting '%s' to rebuild from S3 "
+		       "(chunk_size %u, capacity %" PRIu64 " bytes, checkpoint "
+		       "LSN %" PRIu64 ")\n", ctx->lvs->name, ctx->wal_bdev_name,
+		       fopts.chunk_size, fopts.capacity_bytes, ctx->from_lsn);
+
+	s3_local_dev_format(&fopts, lvs_rebuild_local_dev_done, ctx);
+}
+
+static void
+lvs_rebuild_probe_done(void *cb_arg, const struct s3_ckpt_info *info,
+		       int status)
+{
+	struct lvs_setup_ctx *ctx = cb_arg;
+	struct s3lvol_lvstore *lvs = ctx->lvs;
+	int rc;
+
+	if (status != 0) {
+		SPDK_ERRLOG("lvstore '%s': cannot rebuild from S3 -- reading "
+			    "'%s/meta/checkpoint' failed: %s. Without it there "
+			    "is no chunk size to format the local device with, "
+			    "and no identity to verify the result against\n",
+			    lvs->name, lvs->name, spdk_strerror(-status));
+		lvs_setup_fail(ctx, status);
+		return;
+	}
+
+	/* Geometry from S3, capacity from the caller. The checkpoint's chunk
+	 * size overrides anything the RPC asked for: a mismatch would
+	 * reinterpret every chunk_index in the snapshot. */
+	if (ctx->opts.chunk_size != 0 &&
+	    ctx->opts.chunk_size != info->chunk_size) {
+		SPDK_WARNLOG("lvstore '%s': ignoring the requested chunk size %u; "
+			     "the checkpoint in S3 was taken with %u and that is "
+			     "what the chunk indexes in it mean\n", lvs->name,
+			     ctx->opts.chunk_size, info->chunk_size);
+	}
+	ctx->opts.chunk_size = info->chunk_size;
+	ctx->from_lsn        = info->checkpoint_lsn;
+	ctx->takeover_ckpt_gen = info->gen;
+	ctx->takeover_ckpt_lsn = info->checkpoint_lsn;
+	spdk_uuid_copy(&ctx->expect_uuid, &info->lvs_uuid);
+
+	SPDK_NOTICELOG("lvstore '%s': checkpoint gen=%" PRIu64 " covers LSN %"
+		       PRIu64 " with %" PRIu64 " mappings\n", lvs->name,
+		       info->gen, info->checkpoint_lsn, info->num_entries);
+
+	rc = lvs_rebuild_precheck(ctx);
+	if (rc != 0) {
+		lvs_setup_fail(ctx, rc);
+		return;
+	}
+	s3_incarnation_get(lvs->client, lvs->name,
+			   lvs_rebuild_incarnation_read, ctx);
 }
 
 int
@@ -2455,6 +4081,9 @@ s3lvol_lvstore_attach(const struct s3_lvs_opts *opts, s3lvol_lvs_op_cb cb_fn,
 		      void *cb_arg)
 {
 	struct lvs_setup_ctx *ctx;
+	/* Kept apart from rc: the ring check below runs before
+	 * lvs_setup_begin(), and its result is still needed afterwards. */
+	int wb_rc = -ENOENT;
 	int rc;
 
 	if (!opts || !opts->lvs_name) {
@@ -2464,14 +4093,50 @@ s3lvol_lvstore_attach(const struct s3_lvs_opts *opts, s3lvol_lvs_op_cb cb_fn,
 	if (rc != 0) {
 		return rc;
 	}
-	/* A local device is not optional here. Without one there is no journal,
-	 * so the chunk map cannot be rebuilt, and every object in the bucket is
-	 * an orphan: the data is there but nothing maps an LBA to it. Attaching
-	 * "without a WAL" would produce an lvstore that reads as zeroes. */
+	/* A local device is not optional, in either mode. The ordinary attach
+	 * reads the chunk map out of its journal; a rebuild formats it and then
+	 * writes the rebuilt map back into it. Without one there is nowhere for
+	 * the map to live, and every object in the bucket is an orphan: the data
+	 * is there but nothing maps an LBA to it. */
 	if (!opts->wal_bdev_name) {
-		SPDK_ERRLOG("attaching lvstore '%s' needs the wal_bdev it was "
-			    "created with: the chunk map lives in that device's "
-			    "journal and cannot be reconstructed from S3\n",
+		SPDK_ERRLOG("attaching lvstore '%s' needs a wal_bdev: that is "
+			    "where the chunk map lives\n", opts->lvs_name);
+		return -EINVAL;
+	}
+	/* Rebuilding needs a capacity, because it is the one thing S3 does not
+	 * record. Checked here rather than after the probe so the operator is
+	 * told before the lvstore is claimed and a device is overwritten. */
+	if (opts->rebuild_from_s3 && opts->capacity_bytes == 0) {
+		SPDK_ERRLOG("rebuilding lvstore '%s' from S3 needs the capacity "
+			    "it was created with: unlike the chunk size and the "
+			    "uuid, no object in the bucket records it. Pass at "
+			    "least the original value -- a larger one is safe, a "
+			    "smaller one fails the replay\n", opts->lvs_name);
+		return -EINVAL;
+	}
+	/* A rebuild publishes a new generation on its own, and it formats the
+	 * device rather than reading it, so there is no disk whose generation
+	 * could be adopted. Passing both asks for two different things at once
+	 * and the honest answer is to say so. */
+	if (opts->rebuild_from_s3 && opts->adopt_incarnation) {
+		SPDK_ERRLOG("lvstore '%s': rebuild_from_s3 and "
+			    "adopt_incarnation are alternatives, not a pair. A "
+			    "rebuild formats the device and becomes the current "
+			    "generation by itself; adopt_incarnation keeps what "
+			    "is on the device and makes *that* the current "
+			    "generation\n", opts->lvs_name);
+		return -EINVAL;
+	}
+	/* Nothing to discard on an ordinary attach: it keeps the local device,
+	 * so the ring's records are replayed into the lvstore they belong to --
+	 * which is the whole point of the ring surviving the process. Refused
+	 * rather than ignored, because the flag destroys data and an operator
+	 * who passes it where it does nothing has misunderstood it. */
+	if (opts->discard_writeback && !opts->rebuild_from_s3) {
+		SPDK_ERRLOG("lvstore '%s': discard_writeback only applies to "
+			    "rebuild_from_s3. An ordinary attach recovers the "
+			    "shared write-back ring instead of discarding it, so "
+			    "there is nothing here for this flag to do\n",
 			    opts->lvs_name);
 		return -EINVAL;
 	}
@@ -2480,12 +4145,86 @@ s3lvol_lvstore_attach(const struct s3_lvs_opts *opts, s3lvol_lvs_op_cb cb_fn,
 		return -EEXIST;
 	}
 
+	/* The ring holds writes that were acknowledged to the host and have not
+	 * reached S3. A rebuild declares the local device irrelevant and formats
+	 * it -- but the ring is not on that device, it is in shared memory, and
+	 * nothing downstream rejects it: it carries no generation for the
+	 * incarnation gate to compare, and the rebuilt lvstore keeps the uuid the
+	 * ring was bound to, so the write-back layer's own -EXDEV check sees a
+	 * match. Those records would be replayed into the rebuilt lvstore as
+	 * though they had come from S3.
+	 *
+	 * Checked here, synchronously, before anything is claimed or formatted,
+	 * and only for a rebuild. s3_writeback_cleanup() unlinks an empty ring
+	 * and reports -ENOTEMPTY for one that still has records; -ENOENT means
+	 * there is no ring, which is the normal case on a replacement node.
+	 *
+	 * Create has always done exactly this (see s3lvol_lvstore_create); the
+	 * rebuild path reaches the device through attach and so missed it. */
+	if (opts->rebuild_from_s3) {
+		wb_rc = s3_writeback_cleanup(opts->lvs_name);
+		if (wb_rc == -ENOTEMPTY && !opts->discard_writeback) {
+			SPDK_ERRLOG("lvstore '%s': refusing to rebuild from S3 -- "
+				    "this node's shared write-back ring still "
+				    "holds records that never reached S3, and "
+				    "the ring is their only copy\n",
+				    opts->lvs_name);
+			SPDK_ERRLOG("lvstore '%s': a rebuild would format the "
+				    "local device but leave the ring in place, "
+				    "and nothing further down refuses it -- the "
+				    "ring carries no generation, and the rebuilt "
+				    "lvstore keeps the uuid it was bound to. "
+				    "Those writes would be recovered into the "
+				    "rebuilt lvstore as if S3 had held them\n",
+				    opts->lvs_name);
+			SPDK_ERRLOG("lvstore '%s': attach the original local "
+				    "device instead, which replays the ring into "
+				    "the lvstore the records belong to. Pass "
+				    "discard_writeback=true only to abandon those "
+				    "writes deliberately; force does not and must "
+				    "not cover this\n", opts->lvs_name);
+			return wb_rc;
+		}
+		if (wb_rc != 0 && wb_rc != -ENOENT && wb_rc != -ENOTEMPTY) {
+			SPDK_ERRLOG("lvstore '%s': cannot determine whether this "
+				    "node still holds unflushed write-back "
+				    "records (%s). Refusing to rebuild rather "
+				    "than risk recovering another lvstore's "
+				    "writes into this one\n",
+				    opts->lvs_name, spdk_strerror(-wb_rc));
+			return wb_rc;
+		}
+	}
+
 	rc = lvs_setup_begin(opts, cb_fn, cb_arg, &ctx);
 	if (rc != 0) {
 		return rc;
 	}
 	ctx->attaching = true;
 	ctx->force = opts->force;
+
+	if (opts->rebuild_from_s3) {
+		/* Deliberately *not* opening the local device first, not even to
+		 * see whether it happens to hold a usable super block. Asking
+		 * for a rebuild says the disk is not the authority; honouring
+		 * whatever is on it would make the outcome depend on the state
+		 * of a device the caller has already written off. */
+		ctx->rebuilding = true;
+		/* Separate from rc, which lvs_setup_begin() below overwrites
+		 * before this is read. */
+		ctx->discard_writeback = opts->discard_writeback &&
+					 wb_rc == -ENOTEMPTY;
+		SPDK_NOTICELOG("lvstore '%s': rebuilding from S3 -- '%s' will be "
+			       "formatted and the chunk map reconstructed from "
+			       "the checkpoint and the shipped journal "
+			       "segments\n", ctx->lvs->name, ctx->wal_bdev_name);
+		/* Claim the lvstore before probing the checkpoint so the
+		 * takeover baseline cannot be overtaken by a holder that was
+		 * still running. */
+		s3_owner_acquire(ctx->lvs->client, ctx->lvs->name, NULL,
+				 ctx->force, lvs_setup_owner_acquired, ctx);
+		return 0;
+	}
 
 	s3_local_dev_open(ctx->wal_bdev_name, ctx->cache_bdev_name,
 			  lvs_attach_local_dev_opened, ctx);

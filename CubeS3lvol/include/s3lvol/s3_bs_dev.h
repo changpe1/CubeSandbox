@@ -27,6 +27,7 @@
 #include "s3lvol/s3_client.h"
 #include "s3lvol/s3_flusher.h"
 #include "s3lvol/s3_journal.h"
+#include "s3lvol/s3_jship.h"
 #include "s3lvol/s3_wal.h"
 
 struct s3_ctx;             /* opaque; the internal context, see s3_bs_dev_internal.h */
@@ -299,12 +300,62 @@ int s3_bs_dev_attach_journal(struct spdk_bs_dev *bs_dev, struct s3_journal *jour
 			     struct s3_local_dev *local_dev);
 
 /**
+ * Keep the checkpoint poller (and explicit requests, which get -EBUSY) from
+ * snapshotting while \c hold is set.
+ *
+ * For the attach chain, which registers the poller as soon as the journal is
+ * attached but is still rebuilding the chunk map from three replays after
+ * that. A snapshot taken in between would overwrite `<lvs>/meta/checkpoint`
+ * with a half-built map -- and on a rebuild it would also carry the
+ * freshly-formatted super block's all-zero uuid and a gen restarted from 1.
+ * It would also change S3 before the takeover baseline is recorded, which
+ * is what adopt_incarnation relies on (see s3_incarnation.h).
+ */
+void s3_bs_dev_hold_checkpoints(struct spdk_bs_dev *bs_dev, bool hold);
+
+/**
+ * Raise the checkpoint generation counter and covered LSN to at least \c gen
+ * and \c lsn, typically from the snapshot just loaded from S3.
+ *
+ * Both otherwise resume from the local super block, which is behind S3 after a
+ * crash between upload and super block update, and is 0 on a device a rebuild
+ * has just formatted. Without seeding gen, the next snapshot would carry a gen
+ * S3 has already seen; without seeding lsn, an idle rebuilt lvstore would take
+ * a redundant snapshot on its first timer tick (invalidating an adopt baseline
+ * even though nothing was written).
+ */
+void s3_bs_dev_seed_checkpoint(struct spdk_bs_dev *bs_dev, uint64_t gen,
+			       uint64_t lsn);
+
+/**
  * Apply one replayed journal record. Pass this as s3_journal_replay()'s apply
  * callback, *before* the WAL is replayed: the journal describes which S3 objects
  * exist, and the WAL then re-applies whatever had not reached them yet.
  */
 int s3_bs_dev_journal_apply(struct spdk_bs_dev *bs_dev,
 			    const struct s3_journal_record *rec);
+
+/**
+ * Ship the chunk map journal to S3 through \c jship (see s3_jship.h).
+ *
+ * Two things change once this is attached:
+ *
+ *   - every record the journal makes durable is also uploaded, so S3 holds the
+ *     chunk map's recent history and not just the last checkpoint;
+ *   - an object a mapping supersedes is deleted only once S3 has the mapping
+ *     that replaced it, instead of as soon as the local journal does. Without
+ *     this, a node lost between those two moments leaves S3 with a checkpoint
+ *     referencing objects that no longer exist.
+ *
+ * The caller keeps ownership: the device drains the jship during destroy (so
+ * the last records still reach S3) but never frees it. Destroy it after the
+ * destroy callback has fired, alongside the journal.
+ *
+ * May be called before or after s3_bs_dev_attach_journal(). Must be called
+ * before the first write is acknowledged, or the records before it are never
+ * shipped and the objects they superseded are already gone.
+ */
+int s3_bs_dev_attach_jship(struct spdk_bs_dev *bs_dev, struct s3_jship *jship);
 
 /* ==========================================================================
  * Server-side ingest (CopyObject into the chunk map)
@@ -384,6 +435,25 @@ struct s3_bs_dev_stats {
 	uint32_t ckpt_interval_sec; /* time-based trigger currently in effect */
 	uint64_t journal_used_bytes;
 	uint64_t journal_capacity_bytes;
+
+	/* Journal shipping. jship_lag_lsn is the interesting one: it is how far
+	 * S3's copy of the chunk map trails the local journal, i.e. how many
+	 * mappings a recovery from S3 alone would be missing right now. It should
+	 * hover around zero and return to it; a value that only grows means the
+	 * uploads are failing (jship_upload_failures says so) and superseded
+	 * objects are piling up unlit (jship_retires_pending). */
+	bool     jship_attached;
+	uint64_t jship_s3_lsn;
+	uint64_t jship_lag_lsn;
+	uint64_t jship_segments_live;
+	uint64_t jship_segments_uploaded;
+	uint64_t jship_upload_failures;
+	uint64_t jship_segments_deleted;
+	uint64_t jship_records_uploaded;
+	uint64_t jship_records_pending;
+	uint64_t jship_retires_pending;
+	uint64_t jship_retires_released;
+	uint64_t jship_retires_dropped;
 
 	/* Why the flusher was given a chunk. See s3_overlay_set_flush_policy: a
 	 * write-heavy run should be mostly "full", a trickle mostly "aged", and a
