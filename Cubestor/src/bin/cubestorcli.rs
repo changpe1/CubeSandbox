@@ -113,6 +113,7 @@ enum StoredBackend {
     Local {
         dir: String,
     },
+    S3Pool,
 }
 
 #[derive(Clone)]
@@ -227,6 +228,7 @@ fn require_backend(expected: &str) {
     let actual = match cfg.backend {
         StoredBackend::Overlay { .. } => "overlay",
         StoredBackend::Local { .. } => "local",
+        StoredBackend::S3Pool => "s3pool",
     };
     if actual != expected {
         die(format!(
@@ -245,7 +247,7 @@ fn pick<'a>(given: Option<&'a str>, fallback: Option<&'static str>) -> Option<&'
 fn default_local() -> Option<&'static str> {
     match &tool_config()?.backend {
         StoredBackend::Overlay { local, .. } => Some(local.as_str()),
-        StoredBackend::Local { .. } => None,
+        StoredBackend::Local { .. } | StoredBackend::S3Pool => None,
     }
 }
 
@@ -361,7 +363,7 @@ fn store_source_error(prefix: &str, error: Error) -> Error {
 fn default_local_backend_dir() -> Option<&'static str> {
     match &tool_config()?.backend {
         StoredBackend::Local { dir } => Some(dir.as_str()),
-        StoredBackend::Overlay { .. } => None,
+        StoredBackend::Overlay { .. } | StoredBackend::S3Pool => None,
     }
 }
 
@@ -369,6 +371,7 @@ fn default_data_dir() -> Option<&'static str> {
     match &tool_config()?.backend {
         StoredBackend::Overlay { local, .. } => Some(local.as_str()),
         StoredBackend::Local { dir } => Some(dir.as_str()),
+        StoredBackend::S3Pool => None,
     }
 }
 
@@ -376,6 +379,7 @@ fn default_plugin() -> Option<&'static str> {
     match &tool_config()?.backend {
         StoredBackend::Overlay { .. } => Some("cubestor"),
         StoredBackend::Local { .. } => Some("local"),
+        StoredBackend::S3Pool => Some("s3pool"),
     }
 }
 
@@ -430,6 +434,7 @@ fn default_create_dir(family: DirFamily) -> Option<&'static str> {
         (DirFamily::Image, StoredBackend::Overlay { shared, .. }) => Some(shared.as_str()),
         (DirFamily::Local, StoredBackend::Overlay { .. }) => None,
         (DirFamily::Image, StoredBackend::Local { .. }) => None,
+        (_, StoredBackend::S3Pool) => None,
     }
 }
 
@@ -447,6 +452,7 @@ fn default_named_dir(name: &str, family: DirFamily) -> Option<&'static str> {
         }
         (DirFamily::Local, StoredBackend::Overlay { .. }) => None,
         (DirFamily::Image, StoredBackend::Local { .. }) => None,
+        (_, StoredBackend::S3Pool) => None,
     }
 }
 
@@ -1434,6 +1440,9 @@ fn cmd_create(args: &[String]) {
             "--name" => name = Some(need(args, &mut i)),
             "--priority" => priority_arg = Some(parse_priority(need(args, &mut i))),
             "--type" => type_arg = Some(need(args, &mut i)),
+            "--role" => {
+                let _ = need(args, &mut i);
+            }
             "--block-size" => block_size = parse_block_size(need(args, &mut i)),
             "--journal-size" => journal_size = parse_journal_size(need(args, &mut i)),
             "--verify" => verify = true,
@@ -3106,6 +3115,9 @@ fn cmd_clone(args: &[String]) {
             "--dst" => dst_name = Some(need(args, &mut i)),
             "--priority" => priority_arg = Some(parse_priority(need(args, &mut i))),
             "--type" => type_arg = Some(need(args, &mut i)),
+            "--role" => {
+                let _ = need(args, &mut i);
+            }
             "--follow" => follow = parse_follow(need(args, &mut i)),
             "--readonly" => extra_local_flags |= CUBESTOR_L_F_READONLY,
             _ if parse_cache_option(args, &mut i, &mut cache) => {}
@@ -8383,7 +8395,8 @@ fn find_server_volume_dirs(socket: &str) -> Option<(String, String)> {
                 shared_dir.to_string_lossy().into_owned(),
             ))
         }
-        cubestor::config::BackendConfig::Local { .. } => None,
+        cubestor::config::BackendConfig::Local { .. }
+        | cubestor::config::BackendConfig::S3Pool(_) => None,
     }
 }
 
@@ -8398,7 +8411,8 @@ fn find_server_local_block_remap(socket: &str) -> bool {
         cubestor::config::BackendConfig::Overlay {
             local_block_remap, ..
         } => local_block_remap,
-        cubestor::config::BackendConfig::Local { .. } => false,
+        cubestor::config::BackendConfig::Local { .. }
+        | cubestor::config::BackendConfig::S3Pool(_) => false,
     }
 }
 
@@ -9026,6 +9040,9 @@ fn cmd_nvme_attach(args: &[String]) {
             "--listen" => listen = Some(need(args, &mut i)),
             "--control" => control_arg = Some(need(args, &mut i)),
             "--name" => name = Some(need(args, &mut i)),
+            "--role" => {
+                let _ = need(args, &mut i);
+            }
             "--readonly" => readonly = true,
             "--reclaimable" => reclaimable = true,
             "--reconnect-delay" => reconnect_delay = Some(need(args, &mut i)),
@@ -9236,6 +9253,9 @@ fn cmd_ublk_attach(args: &[String]) {
             "--control" => control_arg = Some(need(args, &mut i)),
             "--name" => name = Some(need(args, &mut i)),
             "--device" => device = Some(need(args, &mut i)),
+            "--role" => {
+                let _ = need(args, &mut i);
+            }
             "--readonly" => readonly = true,
             "--reclaimable" => reclaimable = true,
             "--io-queues" | "--nr-io-queues" => io_queues = Some(need(args, &mut i)),
@@ -9754,6 +9774,9 @@ fn cmd_attach(args: &[String]) {
             "--control" => control_arg = Some(need(args, &mut i)),
             "--device" => device = Some(need(args, &mut i)),
             "--name" => export = need(args, &mut i),
+            "--role" => {
+                let _ = need(args, &mut i);
+            }
             "--timeout" => timeout_arg = Some(need(args, &mut i)),
             "--blocksize" => block_arg = Some(need(args, &mut i)),
             "--readonly" => readonly = true,
@@ -9930,6 +9953,7 @@ fn config_info(path: &str) -> Option<(String, String, String)> {
             let (plugin, data_dir) = match &cfg.backend {
                 StoredBackend::Overlay { local, .. } => ("cubestor".to_string(), local.clone()),
                 StoredBackend::Local { dir } => ("local".to_string(), dir.clone()),
+                StoredBackend::S3Pool => ("s3pool".to_string(), String::new()),
             };
             return Some((socket, plugin, data_dir));
         }
@@ -9953,6 +9977,9 @@ fn config_info(path: &str) -> Option<(String, String, String)> {
         ),
         cubestor::config::BackendConfig::Local { dir, .. } => {
             ("local".to_string(), dir.to_string_lossy().into_owned())
+        }
+        cubestor::config::BackendConfig::S3Pool(_) => {
+            ("s3pool".to_string(), String::new())
         }
     };
     Some((socket, plugin, data_dir))
@@ -10378,6 +10405,14 @@ fn parse_server_argv(argv: &[String]) -> (String, String, String, String) {
                         String::new(),
                         String::new(),
                         dir.to_string_lossy().into_owned(),
+                    );
+                }
+                cubestor::config::BackendConfig::S3Pool(_) => {
+                    return (
+                        "s3pool".to_string(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
                     );
                 }
             }
@@ -11478,6 +11513,9 @@ fn cmd_local_create(args: &[String]) {
             "--size" => size = Some(need_flag(args, &mut i)),
             "--priority" => priority_arg = Some(parse_priority(need_flag(args, &mut i))),
             "--type" => type_arg = Some(need_flag(args, &mut i)),
+            "--role" => {
+                let _ = need_flag(args, &mut i);
+            }
             "--block-size" => block_size = parse_block_size(need_flag(args, &mut i)),
             "--verify" => verify = true,
             _ if parse_cache_option(args, &mut i, &mut cache) => {}
@@ -11548,6 +11586,9 @@ fn cmd_local_clone(args: &[String]) {
             "--dir" => dir = Some(need_flag(args, &mut i)),
             "--priority" => priority_arg = Some(parse_priority(need_flag(args, &mut i))),
             "--type" => type_arg = Some(need_flag(args, &mut i)),
+            "--role" => {
+                let _ = need_flag(args, &mut i);
+            }
             "--follow" => follow = parse_follow(need_flag(args, &mut i)),
             "--readonly" => readonly = true,
             _ if parse_cache_option(args, &mut i, &mut cache) => {}
@@ -12533,13 +12574,218 @@ fn configured_backend() -> Option<&'static str> {
     match tool_config().map(|cfg| &cfg.backend) {
         Some(StoredBackend::Overlay { .. }) => Some("overlay"),
         Some(StoredBackend::Local { .. }) => Some("local"),
+        Some(StoredBackend::S3Pool) => Some("s3pool"),
         None => None,
     }
 }
 
 /// Top-level volume commands follow `[backend] type`. Without a config file
 /// they stay on the overlay path. `overlay` and `local` prefixes are unchanged.
+fn s3pool_control(line: &str) -> String {
+    if line.contains('\n') || line.contains('\r') {
+        die("control command must not contain newlines");
+    }
+    let Some(cfg) = tool_config() else {
+        die("s3pool commands require --config");
+    };
+    let mut stream = UnixStream::connect(&cfg.control).unwrap_or_else(|e| {
+        die(format!("connect {}: {e}", cfg.control));
+    });
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    stream
+        .write_all(format!("{line}\n").as_bytes())
+        .unwrap_or_else(|e| die(format!("write control: {e}")));
+    let mut body = String::new();
+    stream
+        .read_to_string(&mut body)
+        .unwrap_or_else(|e| die(format!("read control: {e}")));
+    body
+}
+
+fn validate_s3pool_token<'a>(label: &str, value: &'a str) -> &'a str {
+    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        die(format!("invalid {label} '{value}'"));
+    }
+    value
+}
+
+fn cmd_s3pool_volume(cmd: &str, args: &[String]) {
+    if configured_backend() != Some("s3pool") {
+        die("this command requires [backend] type = s3pool");
+    }
+    let mut name = None;
+    let mut size = None;
+    let mut role: Option<String> = None;
+    let mut kind = "volume".to_string();
+    let mut compact = false;
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| die("--name requires a value"));
+                validate_s3pool_token("--name", &v);
+                name = Some(v);
+            }
+            "--size" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| die("--size requires a value"));
+                size = Some(v);
+            }
+            "--role" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| die("--role requires a value"));
+                validate_s3pool_token("--role", &v);
+                role = Some(v);
+            }
+            "--type" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| die("--type requires volume or snapshot"));
+                validate_s3pool_token("--type", &v);
+                kind = v;
+            }
+            "--compact" => {
+                compact = true;
+            }
+            "--readonly" => {
+                die(format!(
+                    "--readonly is not supported by s3pool {cmd}; use 'attach --name <vol> --readonly' for read-only block device sessions"
+                ));
+            }
+            "--follow" | "--verify" => {
+                if args[i] == "--follow" {
+                    i += 1;
+                }
+            }
+            other if other.starts_with('-') => {
+                die(format!("unknown option '{other}' for s3pool {cmd}"));
+            }
+            other => {
+                validate_s3pool_token("argument", other);
+                positional.push(other.to_string());
+            }
+        }
+        i += 1;
+    }
+    let line = match cmd {
+        "create" => {
+            let name = name
+                .or_else(|| positional.first().cloned())
+                .unwrap_or_else(|| die("create requires --name"));
+            let size = size.unwrap_or_else(|| die("create requires --size"));
+            let bytes = parse_size(&size).unwrap_or_else(|e| die_error(e));
+            let role = role.as_deref().unwrap_or("data");
+            format!("S3POOL_CREATE {name} {bytes} --role {role}")
+        }
+        "snapshot" => {
+            if positional.len() != 2 {
+                die("snapshot requires volume and snapshot names");
+            }
+            format!("S3POOL_SNAPSHOT {} {}", positional[0], positional[1])
+        }
+        "clone" => {
+            if positional.len() != 2 {
+                die("clone requires source snapshot and destination volume");
+            }
+            match role.as_deref() {
+                Some(r) => format!("S3POOL_CLONE {} {} --role {r}", positional[0], positional[1]),
+                None => format!("S3POOL_CLONE {} {}", positional[0], positional[1]),
+            }
+        }
+        "delete" => {
+            let mut delete_kind = kind;
+            let mut target = name;
+            if matches!(
+                positional.first().map(String::as_str),
+                Some("volume" | "snapshot" | "remote-snapshot")
+            ) {
+                delete_kind = positional[0].clone();
+                target = target.or_else(|| positional.get(1).cloned());
+            } else {
+                target = target.or_else(|| positional.first().cloned());
+            }
+            let target = target.unwrap_or_else(|| die("delete requires a name"));
+            if delete_kind != "volume"
+                && delete_kind != "snapshot"
+                && delete_kind != "remote-snapshot"
+            {
+                die("delete --type must be volume, snapshot, or remote-snapshot");
+            }
+            format!("S3POOL_DELETE {delete_kind} {target}")
+        }
+        "publish" => {
+            if positional.len() != 2 {
+                die("publish requires local snapshot and remote id");
+            }
+            format!("S3POOL_PUBLISH {} {}", positional[0], positional[1])
+        }
+        "remote-clone" => {
+            if positional.len() != 2 {
+                die("remote-clone requires source and destination snapshot ids");
+            }
+            format!("S3POOL_REMOTE_CLONE {} {}", positional[0], positional[1])
+        }
+        "attach" => {
+            if positional.len() != 2 {
+                die("attach requires remote snapshot and volume name");
+            }
+            let role = role.as_deref().unwrap_or("data");
+            format!("S3POOL_ATTACH {} {} --role {role}", positional[0], positional[1])
+        }
+        "pool" => match positional.first().map(String::as_str) {
+            Some("status") => {
+                if positional.len() != 1 {
+                    die("pool status takes no extra arguments");
+                }
+                "S3POOL_STATUS".to_string()
+            }
+            Some("resize") => {
+                let size = size
+                    .or_else(|| positional.get(1).cloned())
+                    .unwrap_or_else(|| die("pool resize requires --size"));
+                let bytes = parse_size(&size).unwrap_or_else(|e| die_error(e));
+                format!("S3POOL_RESIZE {bytes}")
+            }
+            _ => die("pool requires status or resize"),
+        },
+        "gc" => {
+            if !positional.is_empty() {
+                die("gc takes no positional arguments");
+            }
+            if compact {
+                "S3POOL_GC --compact".to_string()
+            } else {
+                "S3POOL_GC".to_string()
+            }
+        }
+        other => die(format!("unsupported s3pool command '{other}'")),
+    };
+    let body = s3pool_control(&line);
+    if body.starts_with("error") {
+        die(body.trim().to_string());
+    }
+    print!("{body}");
+}
+
 fn dispatch_volume(cmd: &str, args: &[String]) {
+    if configured_backend() == Some("s3pool") {
+        cmd_s3pool_volume(cmd, args);
+        return;
+    }
     if configured_backend() == Some("local") {
         match cmd {
             "create" => cmd_local_create(args),
@@ -12833,6 +13079,14 @@ fn main() {
                 follow_enabled,
                 false,
             ),
+            cubestor::config::BackendConfig::S3Pool(_) => (
+                StoredBackend::S3Pool,
+                cubestor::backend::overlay::reclaim::ReclaimSettings::disabled(),
+                0,
+                0,
+                false,
+                false,
+            ),
         };
         let frontend_listen = match &frontend {
             ConfiguredFrontend::Nbd => socket.as_str(),
@@ -12903,6 +13157,9 @@ fn main() {
         "create" | "import" | "clone" | "sync" | "delete" | "mark-shared" | "resize" => {
             dispatch_volume(cmd, sub_args);
         }
+        "snapshot" | "publish" | "remote-clone" | "pool" | "gc" => {
+            cmd_s3pool_volume(cmd, sub_args);
+        }
         "set-local-flags" => cmd_update_local_flags(sub_args, configured_backend(), false),
         "clear-local-flags" => cmd_update_local_flags(sub_args, configured_backend(), true),
         "reclaim" => cmd_reclaim(sub_args),
@@ -12917,6 +13174,13 @@ fn main() {
             } else {
                 cmd_export(sub_args, true);
             }
+        }
+        "attach"
+            if configured_backend() == Some("s3pool")
+                && !sub_args.iter().any(|arg| arg == "--name")
+                && sub_args.iter().any(|arg| !arg.starts_with('-')) =>
+        {
+            cmd_s3pool_volume("attach", sub_args);
         }
         "attach" | "detach" | "flush" | "devices" | "stats" => dispatch_unified(cmd, sub_args),
         other => die(format!("unknown command '{other}'")),

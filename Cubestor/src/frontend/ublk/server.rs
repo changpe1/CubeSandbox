@@ -679,6 +679,7 @@ pub(super) fn compute_params(
     can_flush: bool,
     can_fua: bool,
     can_zero: bool,
+    can_discard: bool,
 ) -> std::result::Result<UblkParams, String> {
     let logical_bs = min_block;
     let max_logical_bs = (page_size() as u32).max(4096);
@@ -702,13 +703,18 @@ pub(super) fn compute_params(
     let max_sectors = max_io_bytes / 512;
     let mut types = UBLK_PARAM_TYPE_BASIC;
     let mut discard = UblkParamDiscard::default();
-    if can_zero && !readonly {
+    if (can_zero || can_discard) && !readonly {
         types |= UBLK_PARAM_TYPE_DISCARD;
         discard.discard_granularity = physical_bs;
         discard.discard_alignment = 0;
-        discard.max_discard_sectors = 0;
-        discard.max_discard_segments = 0;
-        discard.max_write_zeroes_sectors = max_sectors;
+        if can_discard {
+            discard.max_discard_sectors = max_sectors;
+            discard.max_discard_segments = 1;
+        } else {
+            discard.max_discard_sectors = 0;
+            discard.max_discard_segments = 0;
+        }
+        discard.max_write_zeroes_sectors = if can_zero { max_sectors } else { 0 };
     }
     Ok(UblkParams {
         len: std::mem::size_of::<UblkParams>() as u32,
@@ -815,6 +821,7 @@ fn attach_device(
         info.can_flush,
         info.can_fua,
         info.can_zero,
+        info.can_discard,
     )?;
 
     let mut ctrl = UblkControl::open().map_err(|e| format!("open /dev/ublk-control: {e}"))?;

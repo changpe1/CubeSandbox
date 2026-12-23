@@ -1220,6 +1220,7 @@ mod tests {
         let backend = LocalBackend::open(&root, false).unwrap();
         check_block_sizes(&backend, 512);
         std::fs::remove_dir_all(root).unwrap();
+        check_block_sizes(&crate::frontend::tests::TestPool::new(65536), 4096);
     }
 
     fn check_block_sizes(backend: &dyn Backend, minimum: u32) {

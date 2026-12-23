@@ -56,6 +56,19 @@ fn tcp_discovery_and_read_write() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn tcp_s3pool_4kn_namespace_and_io() {
+    let size = 64 * 4096;
+    let backend = crate::frontend::tests::TestPool::new(size);
+    let session = backend.open("disk", true).unwrap();
+    exercise_namespace(Arc::new(backend), size, 4096);
+    let mut check = vec![0u8; 8192];
+    session.pread(&mut check, 8192, IoFlags::default()).unwrap();
+    assert_eq!(check[0], 0x33);
+    assert_eq!(&check[1..4096], &[0x5A; 4095]);
+    assert_eq!(&check[4096..], &[0; 4096]);
+}
+
 fn inline_payload() -> Vec<u8> {
     let mut data = vec![0xA5; 4096];
     data[0] = 0x11;

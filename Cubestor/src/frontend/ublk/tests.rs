@@ -114,7 +114,7 @@ fn binding_roundtrip_and_name_parsers() {
 #[test]
 fn logical_blocks_do_not_change_ublk_sector_units() {
     let params = |size, block| {
-        compute_params(size, block, 4096, 65536, false, true, true, true)
+        compute_params(size, block, 4096, 65536, false, true, true, true, false)
     };
     for block in [512, 4096] {
         let p = params(65536, block).unwrap();
@@ -138,12 +138,15 @@ fn compute_params_clamps_large_physical_block_size() {
         true,
         true,
         true,
+        false,
     )
     .unwrap();
     assert_eq!(1u32 << p.basic.logical_bs_shift, 512);
     assert_eq!(1u32 << p.basic.physical_bs_shift, 512 * 1024);
     assert_eq!(p.discard.discard_granularity, 512 * 1024);
     assert_eq!(p.discard.max_write_zeroes_sectors, 1024);
+    assert_eq!(p.discard.max_discard_sectors, 0);
+    assert_eq!(p.discard.max_discard_segments, 0);
 
     // Read-only devices must not advertise write-cache, FUA, or discard/write-zeroes.
     let ro = compute_params(
@@ -155,12 +158,30 @@ fn compute_params_clamps_large_physical_block_size() {
         true,
         true,
         true,
+        false,
     )
     .unwrap();
     assert_ne!(ro.basic.attrs & UBLK_ATTR_READ_ONLY, 0);
     assert_eq!(ro.basic.attrs & UBLK_ATTR_VOLATILE_CACHE, 0);
     assert_eq!(ro.basic.attrs & UBLK_ATTR_FUA, 0);
     assert_eq!(ro.types & UBLK_PARAM_TYPE_DISCARD, 0);
+
+    let discard = compute_params(
+        64 * 1024 * 1024,
+        4096,
+        4096,
+        512 * 1024,
+        false,
+        true,
+        true,
+        true,
+        true,
+    )
+    .unwrap();
+    assert_ne!(discard.types & UBLK_PARAM_TYPE_DISCARD, 0);
+    assert_eq!(discard.discard.max_discard_sectors, 1024);
+    assert_eq!(discard.discard.max_discard_segments, 1);
+    assert_eq!(discard.discard.max_write_zeroes_sectors, 1024);
 }
 
 #[test]
@@ -316,6 +337,7 @@ fn open_backend_session_falls_back_to_readonly_only_on_eacces_or_erofs() {
                 can_fast_zero: self.writable,
                 can_extents: false,
                 can_multi_conn: true,
+                can_discard: false,
             }
         }
         fn pread(&self, _buf: &mut [u8], _offset: u64, _flags: IoFlags) -> CoreResult<()> {

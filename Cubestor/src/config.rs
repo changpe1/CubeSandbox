@@ -162,6 +162,7 @@ pub enum BackendConfig {
         writebehind: WriteBehindConfig,
         local_ratelimit: RateSpec,
     },
+    S3Pool(crate::backend::s3pool::S3PoolConfig),
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +256,30 @@ const OVERLAY_KEYS: &[&str] = &[
     "shared-read-bandwidth",
     "shared-write-iops",
     "shared-write-bandwidth",
+];
+const S3POOL_KEYS: &[&str] = &[
+    "type",
+    "pool-device",
+    "pool-file",
+    "pool-size",
+    "s3-endpoint",
+    "s3-region",
+    "s3-bucket",
+    "s3-prefix",
+    "s3-addressing",
+    "s3-access-key-file",
+    "s3-secret-key-file",
+    "pool-read-iops",
+    "pool-read-bandwidth",
+    "pool-write-iops",
+    "pool-write-bandwidth",
+    "pool-vol-max-dirty-bytes",
+    "s3-read-bandwidth",
+    "s3-write-bandwidth",
+    "s3-max-rps",
+    "s3-fg-read-reserve-pct",
+    "s3-buffer-pool-size",
+    "codec-threads",
 ];
 const FILE_KEYS: &[&str] = &[
     "type",
@@ -410,7 +435,10 @@ fn insert(
         "common" => COMMON_KEYS,
         "frontend" => FRONTEND_KEYS,
         "backend" => {
-            if OVERLAY_KEYS.contains(&key.as_str()) || FILE_KEYS.contains(&key.as_str()) {
+            if OVERLAY_KEYS.contains(&key.as_str())
+                || FILE_KEYS.contains(&key.as_str())
+                || S3POOL_KEYS.contains(&key.as_str())
+            {
                 &[]
             } else {
                 return Err(format!("{origin}: unknown backend key '{key}'"));
@@ -470,6 +498,7 @@ fn apply_args(
             if STORAGE_LIMIT_KEYS.contains(&key.as_str())
                 || OVERLAY_KEYS.contains(&key.as_str())
                 || FILE_KEYS.contains(&key.as_str())
+                || S3POOL_KEYS.contains(&key.as_str())
             {
                 insert(sections, "backend", key, v.to_string(), "command line")?;
                 i += 1;
@@ -693,7 +722,28 @@ fn apply_flag(
         | "shared-read-iops"
         | "shared-read-bandwidth"
         | "shared-write-iops"
-        | "shared-write-bandwidth" => {
+        | "shared-write-bandwidth"
+        | "pool-device"
+        | "pool-file"
+        | "pool-size"
+        | "s3-endpoint"
+        | "s3-region"
+        | "s3-bucket"
+        | "s3-prefix"
+        | "s3-addressing"
+        | "s3-access-key-file"
+        | "s3-secret-key-file"
+        | "pool-read-iops"
+        | "pool-read-bandwidth"
+        | "pool-write-iops"
+        | "pool-write-bandwidth"
+        | "pool-vol-max-dirty-bytes"
+        | "s3-read-bandwidth"
+        | "s3-write-bandwidth"
+        | "s3-max-rps"
+        | "s3-fg-read-reserve-pct"
+        | "s3-buffer-pool-size"
+        | "codec-threads" => {
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
         }
@@ -914,10 +964,11 @@ fn assemble(
         .get("type")
         .map(|s| s.as_str())
         .or_else(|| infer_backend(&sections.backend))
-        .ok_or_else(|| "missing --backend (overlay or local)".to_string())?;
+        .ok_or_else(|| "missing --backend (overlay, local, or s3pool)".to_string())?;
     let backend = match backend_type {
         "overlay" => {
             reject_backend_keys(&sections.backend, &["dir"], "overlay")?;
+            reject_s3pool_keys(&sections.backend, "overlay")?;
             let local_dir = sections
                 .backend
                 .get("local-dir")
@@ -1044,6 +1095,7 @@ fn assemble(
                 ],
                 "local",
             )?;
+            reject_s3pool_keys(&sections.backend, "local")?;
             let dir = sections
                 .backend
                 .get("dir")
@@ -1067,6 +1119,7 @@ fn assemble(
                 local_ratelimit,
             }
         }
+        "s3pool" => BackendConfig::S3Pool(parse_s3pool(&sections.backend)?),
         other => return Err(format!("unknown backend '{other}'")),
     };
     let sync_iops = parse_iops(&sections.cli, "sync-iops")?;
@@ -1126,6 +1179,179 @@ fn reject_backend_keys(map: &Map, keys: &[&str], backend: &str) -> std::result::
     Ok(())
 }
 
+fn reject_s3pool_keys(map: &Map, backend: &str) -> std::result::Result<(), String> {
+    for key in S3POOL_KEYS {
+        if *key != "type" && map.contains_key(*key) {
+            return Err(format!(
+                "parameter '{key}' does not belong to {backend} backend"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_s3pool(map: &Map) -> std::result::Result<crate::backend::s3pool::S3PoolConfig, String> {
+    use crate::backend::s3pool::{
+        S3Addressing, S3PoolConfig, DEFAULT_CODEC_THREADS, DEFAULT_POOL_VOL_MAX_DIRTY_BYTES,
+        DEFAULT_S3_BUFFER_POOL_SIZE, DEFAULT_S3_FG_READ_RESERVE_PCT,
+    };
+    for key in map.keys() {
+        if key != "type" && !S3POOL_KEYS.contains(&key.as_str()) {
+            return Err(format!("parameter '{key}' does not belong to s3pool backend"));
+        }
+    }
+
+    let pool_device = map.get("pool-device").map(PathBuf::from);
+    let pool_file = map.get("pool-file").map(PathBuf::from);
+    match (&pool_device, &pool_file) {
+        (Some(_), Some(_)) => {
+            return Err("s3pool backend requires exactly one of pool-device or pool-file".into())
+        }
+        (None, None) => {
+            return Err("s3pool backend requires pool-device or pool-file".into())
+        }
+        _ => {}
+    }
+    let pool_size = match map.get("pool-size") {
+        Some(v) => Some(parse_size_key("pool-size", v)?),
+        None => None,
+    };
+    if let Some(path) = &pool_file {
+        if path.exists() {
+            let len = fs::metadata(path)
+                .map_err(|e| format!("stat pool-file {}: {e}", path.display()))?
+                .len();
+            if let Some(want) = pool_size {
+                if want != len {
+                    return Err(format!(
+                        "pool-size {want} does not match existing pool-file length {len}"
+                    ));
+                }
+            }
+        } else if pool_size.is_none() {
+            return Err("pool-file does not exist; pool-size is required to create it".into());
+        }
+    }
+    if pool_device.is_some() && pool_size.is_some() {
+        return Err("pool-size is only valid with pool-file".into());
+    }
+
+    let s3_endpoint = map
+        .get("s3-endpoint")
+        .cloned()
+        .ok_or_else(|| "s3pool backend requires s3-endpoint".to_string())?;
+    let s3_region = map
+        .get("s3-region")
+        .cloned()
+        .unwrap_or_else(|| "us-east-1".to_string());
+    let s3_bucket = map
+        .get("s3-bucket")
+        .cloned()
+        .ok_or_else(|| "s3pool backend requires s3-bucket".to_string())?;
+    let s3_prefix = map.get("s3-prefix").cloned().unwrap_or_default();
+    let s3_addressing = match map.get("s3-addressing") {
+        Some(v) => S3Addressing::parse(v)?,
+        None => S3Addressing::Path,
+    };
+    let access_file = map.get("s3-access-key-file").map(PathBuf::from);
+    let secret_file = map.get("s3-secret-key-file").map(PathBuf::from);
+    let s3_access_key = load_s3_secret(
+        "CUBEBLOCK_S3_ACCESS_KEY",
+        access_file.as_deref(),
+        "s3-access-key-file",
+    )?;
+    let s3_secret_key = load_s3_secret(
+        "CUBEBLOCK_S3_SECRET_KEY",
+        secret_file.as_deref(),
+        "s3-secret-key-file",
+    )?;
+
+    let pool_vol_max_dirty_bytes = match map.get("pool-vol-max-dirty-bytes") {
+        Some(v) => parse_size_key("pool-vol-max-dirty-bytes", v)?,
+        None => DEFAULT_POOL_VOL_MAX_DIRTY_BYTES,
+    };
+    let s3_fg_read_reserve_pct = match map.get("s3-fg-read-reserve-pct") {
+        Some(v) => {
+            let n: u8 = v
+                .parse()
+                .map_err(|_| format!("invalid s3-fg-read-reserve-pct '{v}'"))?;
+            if n > 100 {
+                return Err("s3-fg-read-reserve-pct must be 0..=100".into());
+            }
+            n
+        }
+        None => DEFAULT_S3_FG_READ_RESERVE_PCT,
+    };
+    let s3_buffer_pool_size = match map.get("s3-buffer-pool-size") {
+        Some(v) => parse_size_key("s3-buffer-pool-size", v)?,
+        None => DEFAULT_S3_BUFFER_POOL_SIZE,
+    };
+    let codec_threads = match map.get("codec-threads") {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| format!("invalid codec-threads '{v}'"))?,
+        None => DEFAULT_CODEC_THREADS,
+    };
+    if codec_threads == 0 {
+        return Err("codec-threads must be >= 1".into());
+    }
+
+    Ok(S3PoolConfig {
+        pool_device,
+        pool_file,
+        pool_size,
+        s3_endpoint,
+        s3_region,
+        s3_bucket,
+        s3_prefix,
+        s3_addressing,
+        s3_access_key,
+        s3_secret_key,
+        pool_read_iops: parse_iops(map, "pool-read-iops")?,
+        pool_read_bandwidth: parse_bandwidth(map, "pool-read-bandwidth")?,
+        pool_write_iops: parse_iops(map, "pool-write-iops")?,
+        pool_write_bandwidth: parse_bandwidth(map, "pool-write-bandwidth")?,
+        pool_vol_max_dirty_bytes,
+        s3_read_bandwidth: parse_bandwidth(map, "s3-read-bandwidth")?,
+        s3_write_bandwidth: parse_bandwidth(map, "s3-write-bandwidth")?,
+        s3_max_rps: parse_iops(map, "s3-max-rps")?,
+        s3_fg_read_reserve_pct,
+        s3_buffer_pool_size,
+        codec_threads,
+    })
+}
+
+fn load_s3_secret(
+    env_name: &str,
+    path: Option<&Path>,
+    file_key: &str,
+) -> std::result::Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(value) = std::env::var(env_name) {
+        let value = value.trim().to_string();
+        if value.is_empty() {
+            return Err(format!("{env_name} is empty"));
+        }
+        return Ok(value);
+    }
+    let path = path.ok_or_else(|| format!("s3pool backend requires {file_key} or {env_name}"))?;
+    let meta = fs::metadata(path).map_err(|e| format!("stat {file_key} {}: {e}", path.display()))?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(format!(
+            "{file_key} {} must have permission 0600, got {mode:04o}",
+            path.display()
+        ));
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("read {file_key} {}: {e}", path.display()))?;
+    let line = text.lines().next().unwrap_or("").trim().to_string();
+    if line.is_empty() {
+        return Err(format!("{file_key} {} is empty", path.display()));
+    }
+    Ok(line)
+}
+
 fn infer_backend(map: &Map) -> Option<&str> {
     if map.contains_key("local-dir")
         || map.contains_key("shared-dir")
@@ -1135,6 +1361,8 @@ fn infer_backend(map: &Map) -> Option<&str> {
         Some("overlay")
     } else if map.contains_key("dir") {
         Some("local")
+    } else if map.contains_key("pool-device") || map.contains_key("pool-file") {
+        Some("s3pool")
     } else {
         None
     }
@@ -1500,6 +1728,10 @@ pub fn build_backend_with_verify(
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
             backend.set_verify_policy(verify_policy);
+            Ok(std::sync::Arc::new(backend))
+        }
+        BackendConfig::S3Pool(cfg) => {
+            let backend = crate::backend::s3pool::S3PoolBackend::open(cfg.clone())?;
             Ok(std::sync::Arc::new(backend))
         }
     }
@@ -2275,6 +2507,9 @@ sync-bandwidth = 100M
                 writebehind.max_age_ms,
                 writebehind.max_dirty_bytes,
             ),
+            super::BackendConfig::S3Pool(_) => {
+                panic!("s3pool backend has no local-cache settings")
+            }
         }
     }
 
@@ -2481,5 +2716,133 @@ sync-bandwidth = 100M
         args.extend(["--max-io-size=1M".to_string()]);
         assert_eq!(max_io(&args), Some(1024 * 1024));
         let _ = std::fs::remove_file(path);
+    }
+
+    fn write_secret(path: &std::path::Path, value: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("{value}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn s3pool_base_args(
+        pool_file: &std::path::Path,
+        access: &std::path::Path,
+        secret: &std::path::Path,
+    ) -> Vec<String> {
+        vec![
+            "cubestord".to_string(),
+            "--backend".to_string(),
+            "s3pool".to_string(),
+            "--frontend".to_string(),
+            "nbd".to_string(),
+            "--listen".to_string(),
+            "127.0.0.1:10809".to_string(),
+            "--pool-file".to_string(),
+            pool_file.display().to_string(),
+            "--s3-endpoint".to_string(),
+            "https://minio.example:9000".to_string(),
+            "--s3-bucket".to_string(),
+            "cubestor".to_string(),
+            "--s3-access-key-file".to_string(),
+            access.display().to_string(),
+            "--s3-secret-key-file".to_string(),
+            secret.display().to_string(),
+        ]
+    }
+
+    static S3POOL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn s3pool_config_rejects_pool_device_and_file_together_or_neither() {
+        let _guard = S3POOL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("cubestor-s3pool-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = dir.join("access");
+        let secret = dir.join("secret");
+        write_secret(&access, "ak", 0o600);
+        write_secret(&secret, "sk", 0o600);
+        let pool = dir.join("pool.img");
+        std::fs::write(&pool, vec![0u8; 4096]).unwrap();
+
+        let mut both = s3pool_base_args(&pool, &access, &secret);
+        both.extend(["--pool-device".to_string(), "/dev/nvme1n1".to_string()]);
+        let err = super::load(&both).unwrap_err();
+        assert!(err.contains("exactly one"), "{err}");
+
+        let neither = vec![
+            "cubestord".to_string(),
+            "--backend".to_string(),
+            "s3pool".to_string(),
+            "--frontend".to_string(),
+            "nbd".to_string(),
+            "--listen".to_string(),
+            "127.0.0.1:10809".to_string(),
+            "--s3-endpoint".to_string(),
+            "https://minio.example:9000".to_string(),
+            "--s3-bucket".to_string(),
+            "cubestor".to_string(),
+            "--s3-access-key-file".to_string(),
+            access.display().to_string(),
+            "--s3-secret-key-file".to_string(),
+            secret.display().to_string(),
+        ];
+        let err = super::load(&neither).unwrap_err();
+        assert!(err.contains("pool-device or pool-file"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s3pool_config_rejects_mismatched_pool_size_and_loose_key_mode() {
+        let _guard = S3POOL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("cubestor-s3pool-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = dir.join("access");
+        let secret = dir.join("secret");
+        write_secret(&access, "ak", 0o600);
+        write_secret(&secret, "sk", 0o600);
+        let pool = dir.join("pool.img");
+        std::fs::write(&pool, vec![0u8; 8192]).unwrap();
+
+        let mut args = s3pool_base_args(&pool, &access, &secret);
+        args.extend(["--pool-size".to_string(), "4K".to_string()]);
+        let err = super::load(&args).unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+
+        write_secret(&access, "ak", 0o644);
+        let args = s3pool_base_args(&pool, &access, &secret);
+        let err = super::load(&args).unwrap_err();
+        assert!(err.contains("0600"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s3pool_env_keys_override_files() {
+        let _guard = S3POOL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("cubestor-s3pool-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = dir.join("access");
+        let secret = dir.join("secret");
+        write_secret(&access, "file-ak", 0o600);
+        write_secret(&secret, "file-sk", 0o600);
+        let pool = dir.join("pool.img");
+        std::fs::write(&pool, vec![0u8; 4096]).unwrap();
+
+        std::env::set_var("CUBEBLOCK_S3_ACCESS_KEY", "env-ak");
+        std::env::set_var("CUBEBLOCK_S3_SECRET_KEY", "env-sk");
+        let args = s3pool_base_args(&pool, &access, &secret);
+        let loaded = super::load(&args);
+        std::env::remove_var("CUBEBLOCK_S3_ACCESS_KEY");
+        std::env::remove_var("CUBEBLOCK_S3_SECRET_KEY");
+        let (cfg, _) = loaded.unwrap();
+        match cfg.backend {
+            super::BackendConfig::S3Pool(s3) => {
+                assert_eq!(s3.s3_access_key, "env-ak");
+                assert_eq!(s3.s3_secret_key, "env-sk");
+            }
+            other => panic!("expected s3pool, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

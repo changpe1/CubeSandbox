@@ -478,6 +478,20 @@ fn serve<S: Read + Write + AsRawFd>(
         } else {
             "error SET_LOCAL_FLAGS requires export name and flags\n".to_string()
         }
+    } else if line.starts_with("S3POOL_") {
+        let mutating = !line.starts_with("S3POOL_STATUS");
+        if mutating && !allow_mutate {
+            format!(
+                "error errno={} {line} requires a Unix control socket\n",
+                libc::EACCES
+            )
+        } else if let Some(backend) = backend {
+            backend
+                .handle_control(line)
+                .unwrap_or_else(|| "error unknown command\n".to_string())
+        } else {
+            "error backend does not support S3POOL commands\n".to_string()
+        }
     } else {
         "error unknown command\n".to_string()
     };
@@ -942,5 +956,81 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn s3pool_control_commands_require_unix_and_dispatch_to_backend() {
+        struct S3Mock;
+        impl Backend for S3Mock {
+            fn name(&self) -> &'static str {
+                "s3pool"
+            }
+            fn list_exports(&self) -> crate::core::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn open(
+                &self,
+                _export_name: &str,
+                _force_readonly: bool,
+            ) -> crate::core::Result<Arc<dyn crate::core::Session>> {
+                Err(crate::core::Error::new(libc::ENOENT, "unused"))
+            }
+            fn shutdown(&self) {}
+            fn handle_control(&self, cmd: &str) -> Option<String> {
+                if cmd.starts_with("S3POOL_") {
+                    Some(format!("ok\n{cmd}\nend\n"))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let unix_dir =
+            std::env::temp_dir().join(format!("cubestor-ctl-s3pool-{}", std::process::id()));
+        fs::create_dir_all(&unix_dir).unwrap();
+        let unix_sock = unix_dir.join("daemon.ctl");
+        let unix_server = ControlServer::start_with_backend(
+            ListenAddr::Unix(unix_sock.clone()),
+            Some(Arc::new(S3Mock) as Arc<dyn Backend>),
+        )
+        .unwrap();
+        let send_unix = |cmd: &str| {
+            let mut stream = UnixStream::connect(&unix_sock).unwrap();
+            stream.write_all(cmd.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+        assert_eq!(
+            send_unix("S3POOL_STATUS\n"),
+            "ok\nS3POOL_STATUS\nend\n"
+        );
+        assert_eq!(
+            send_unix("S3POOL_CREATE vol 4096\n"),
+            "ok\nS3POOL_CREATE vol 4096\nend\n"
+        );
+
+        let tcp_server = ControlServer::start_with_backend(
+            parse_endpoint("127.0.0.1:0").unwrap(),
+            Some(Arc::new(S3Mock) as Arc<dyn Backend>),
+        )
+        .unwrap();
+        let ListenAddr::Tcp(addr) = *tcp_server.bound() else {
+            panic!("bound address is not tcp");
+        };
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(b"S3POOL_CREATE vol 4096\n").unwrap();
+        let mut body = String::new();
+        stream.read_to_string(&mut body).unwrap();
+        assert!(body.contains("requires a Unix control socket"), "{body}");
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(b"S3POOL_STATUS\n").unwrap();
+        let mut body = String::new();
+        stream.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "ok\nS3POOL_STATUS\nend\n");
+
+        drop(tcp_server);
+        drop(unix_server);
+        let _ = fs::remove_dir_all(&unix_dir);
     }
 }

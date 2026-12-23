@@ -137,7 +137,7 @@ fn drain_signals(sig_read: &OwnedFd) -> bool {
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 cubestord --config FILE [--frontend nvme|nbd|ublk] [--backend overlay|local] [overrides]\n\
+         \x20 cubestord --config FILE [--frontend nvme|nbd|ublk] [--backend overlay|local|s3pool] [overrides]\n\
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend overlay --local-dir DIR --shared-dir DIR\n\
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\

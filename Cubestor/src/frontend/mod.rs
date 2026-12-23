@@ -44,6 +44,43 @@ pub fn default_worker_threads() -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use crate::backend::s3pool::engine::{Engine, S3PoolSession};
+    use crate::backend::s3pool::pool::{FaultInjectPoolIo, BLOCK_SIZE, DATA_REGION_OFF};
+    use crate::backend::s3pool::wal::VolumeRole;
+    use crate::core::{Backend, Result, Session};
+
+    /// Real 4Kn sessions backed by an in-memory pool, without an S3 endpoint.
+    pub(super) struct TestPool(Arc<Engine>);
+
+    impl TestPool {
+        pub(super) fn new(size: u64) -> Self {
+            let io = FaultInjectPoolIo::new(DATA_REGION_OFF + 64 * BLOCK_SIZE);
+            let engine = Engine::open(Arc::new(io)).unwrap();
+            engine.create_volume("disk", size, VolumeRole::Data).unwrap();
+            Self(engine)
+        }
+    }
+
+    impl Backend for TestPool {
+        fn name(&self) -> &'static str {
+            "s3pool"
+        }
+
+        fn list_exports(&self) -> Result<Vec<String>> {
+            Ok(self.0.list_exports())
+        }
+
+        fn open(&self, name: &str, readonly: bool) -> Result<Arc<dyn Session>> {
+            Ok(Arc::new(S3PoolSession::open(self.0.clone(), name, readonly)?))
+        }
+
+        fn shutdown(&self) {
+            self.0.shutdown();
+        }
+    }
+
     #[test]
     fn rejects_invalid_logical_geometry() {
         for (size, block) in [(0, 512), (4096, 0), (4096, 256), (3072, 1536), (4608, 4096)] {

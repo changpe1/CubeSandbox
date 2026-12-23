@@ -61,6 +61,9 @@ pub struct SessionInfo {
     pub can_fast_zero: bool,
     pub can_extents: bool,
     pub can_multi_conn: bool,
+    /// When true, the ublk frontend advertises DISCARD and routes it to
+    /// [`Session::write_zeroes`]. Existing local/overlay sessions leave this false.
+    pub can_discard: bool,
 }
 
 /// One open volume. Frontends share it across connections and queues.
@@ -103,6 +106,13 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Periodic work for the daemon main thread. Not called from the data path.
     fn maintain(&self) {}
+
+    /// Optional control-socket command handler. `None` means this backend does
+    /// not recognize `cmd`. Mutating commands are only delivered on a Unix
+    /// control socket (`allow_mutate == true` at the control layer).
+    fn handle_control(&self, _cmd: &str) -> Option<String> {
+        None
+    }
 }
 
 pub fn unsupported(op: &str) -> Error {

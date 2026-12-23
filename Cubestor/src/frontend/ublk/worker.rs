@@ -38,8 +38,8 @@ use io_uring::{opcode, squeue, types, IoUring};
 
 use super::uapi::{
     cmd_buf_mmap_offset, cmd_buf_size, io_cmd_bytes, user_copy_offset, UblkIoCmd, UblkIoDesc,
-    UBLK_IO_F_FUA, UBLK_IO_F_NOUNMAP, UBLK_IO_OP_FLUSH, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE,
-    UBLK_IO_OP_WRITE_ZEROES, UBLK_U_IO_COMMIT_AND_FETCH_REQ, UBLK_U_IO_FETCH_REQ,
+    UBLK_IO_F_FUA, UBLK_IO_F_NOUNMAP, UBLK_IO_OP_DISCARD, UBLK_IO_OP_FLUSH, UBLK_IO_OP_READ,
+    UBLK_IO_OP_WRITE, UBLK_IO_OP_WRITE_ZEROES, UBLK_U_IO_COMMIT_AND_FETCH_REQ, UBLK_U_IO_FETCH_REQ,
 };
 use crate::core::{IoFlags, Session};
 use crate::io_util::{lock_unpoison, AlignedBuf};
@@ -1285,7 +1285,7 @@ fn execute_desc(
             Ok(()) => (2, Ok(0)),
             Err(err) => (2, Err(err)),
         },
-        UBLK_IO_OP_WRITE_ZEROES => {
+        op if session_op_writes_zeroes(op) => {
             if dev.readonly {
                 (3, Err(crate::core::Error::erofs("read-only ublk device")))
             } else if len == 0 {
@@ -1400,6 +1400,11 @@ fn user_copy_write(fd: RawFd, buf: &[u8], mut offset: i64) -> io::Result<()> {
     Ok(())
 }
 
+#[inline]
+fn session_op_writes_zeroes(op: u32) -> bool {
+    op == UBLK_IO_OP_WRITE_ZEROES || op == UBLK_IO_OP_DISCARD
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
@@ -1443,5 +1448,13 @@ mod unit_tests {
             "wait_drained returned before worker-held resources were dropped"
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn discard_requests_use_session_write_zeroes() {
+        assert!(session_op_writes_zeroes(UBLK_IO_OP_DISCARD));
+        assert!(session_op_writes_zeroes(UBLK_IO_OP_WRITE_ZEROES));
+        assert!(!session_op_writes_zeroes(UBLK_IO_OP_WRITE));
+        assert!(!session_op_writes_zeroes(UBLK_IO_OP_READ));
     }
 }

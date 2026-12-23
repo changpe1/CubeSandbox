@@ -15,3 +15,4 @@
 
 pub mod local;
 pub mod overlay;
+pub mod s3pool;
