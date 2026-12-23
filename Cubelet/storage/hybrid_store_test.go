@@ -100,11 +100,11 @@ func cubestorTestCLI(args []string) string {
 }
 
 func (s *HybridStore) create(ctx context.Context, name string, sizeBytes uint64, kind string) (*cowVolume, error) {
-	return s.createWithType(ctx, name, sizeBytes, kind, CubestorVolumeTypeTemporary)
+	return s.createWithType(ctx, name, sizeBytes, kind, CubestorVolumeTypeTemporary, cubestorRoleForObject(name, kind))
 }
 
 func (s *HybridStore) clone(ctx context.Context, source, destination, kind string) (*cowVolume, error) {
-	return s.cloneWithOptions(ctx, source, destination, kind, true, false, CubestorVolumeTypeTemporary)
+	return s.cloneWithOptions(ctx, source, destination, kind, true, false, CubestorVolumeTypeTemporary, cubestorRoleForObject(destination, kind))
 }
 
 func newFakeCubestorStore(t *testing.T) (*HybridStore, *[]string) {
@@ -2213,7 +2213,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "snapshot rootfs omits follow because live sandbox keeps writing",
 			source:       "sb-live-rootfs-gen0",
-			wantContains: "clone --readonly --type snapshot sb-live-rootfs-gen0 tpl-snap-live-rootfs",
+			wantContains: "clone --readonly --type snapshot --role rootfs sb-live-rootfs-gen0 tpl-snap-live-rootfs",
 			wantNoFollow: true,
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitSnapshotRootfs(ctx, "sb-live-rootfs-gen0", "snap-live", false)
@@ -2223,7 +2223,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "pause rootfs passes follow true",
 			source:       "sb-paused-rootfs-gen0",
-			wantContains: "clone --follow true --readonly --type checkpoint sb-paused-rootfs-gen0 tpl-snap-paused-rootfs",
+			wantContains: "clone --follow true --readonly --type checkpoint --role rootfs sb-paused-rootfs-gen0 tpl-snap-paused-rootfs",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitSnapshotRootfs(ctx, "sb-paused-rootfs-gen0", "snap-paused", true)
 				return err
@@ -2232,7 +2232,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "default snapshot memory passes follow true with snapshot type",
 			source:       "tpl-base-memory",
-			wantContains: "clone --follow true --type snapshot tpl-base-memory tpl-snap-mem-memory",
+			wantContains: "clone --follow true --type snapshot --role memory tpl-base-memory tpl-snap-mem-memory",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitTemplateMemory(ctx, "tpl-base-memory", "snap-mem", 8192)
 				return err
@@ -2241,7 +2241,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "pause memory propagates checkpoint type from context",
 			source:       "tpl-base-memory",
-			wantContains: "clone --follow true --type checkpoint tpl-base-memory tpl-pause-mem-memory",
+			wantContains: "clone --follow true --type checkpoint --role memory tpl-base-memory tpl-pause-mem-memory",
 			invoke: func(s *HybridStore) error {
 				pauseCtx := WithCubestorVolumeType(ctx, CubestorVolumeTypeCheckpoint)
 				_, err := s.CommitTemplateMemory(pauseCtx, "tpl-base-memory", "pause-mem", 8192)
@@ -2251,7 +2251,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "template memory propagates template type from context",
 			source:       "tpl-base-memory",
-			wantContains: "clone --follow true --type template tpl-base-memory tpl-tpl-mem-memory",
+			wantContains: "clone --follow true --type template --role memory tpl-base-memory tpl-tpl-mem-memory",
 			invoke: func(s *HybridStore) error {
 				tplCtx := WithCubestorVolumeType(ctx, CubestorVolumeTypeTemplate)
 				_, err := s.CommitTemplateMemory(tplCtx, "tpl-base-memory", "tpl-mem", 8192)
@@ -2261,7 +2261,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "restore and create rootfs pass follow true",
 			source:       "tpl-snap-src-rootfs",
-			wantContains: "clone --follow true --type temporary tpl-snap-src-rootfs sb-sb1-rootfs-gen0",
+			wantContains: "clone --follow true --type temporary --role rootfs tpl-snap-src-rootfs sb-sb1-rootfs-gen0",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateSandboxRootfsFromTemplate(ctx, "sb1", "snap-src", 0, 8192)
 				return err
@@ -2270,7 +2270,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "template build rootfs omits follow because legacy capture resumes build VM",
 			source:       "tpl-tpl1-build-rootfs",
-			wantContains: "clone --readonly --type template tpl-tpl1-build-rootfs tpl-tpl1-rootfs",
+			wantContains: "clone --readonly --type template --role rootfs tpl-tpl1-build-rootfs tpl-tpl1-rootfs",
 			wantNoFollow: true,
 			invoke: func(s *HybridStore) error {
 				cubestorTestImages(t, "tpl-tpl1-rootfs", 8192, s.sharedDir)
@@ -2284,6 +2284,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			store, calls := newFakeCubestorStore(t)
+			store.s3pool = true
 			cubestorTestImages(t, tc.source, 8192, store.localDir, store.sharedDir)
 			if err := tc.invoke(store); err != nil {
 				t.Fatal(err)
@@ -2434,15 +2435,15 @@ func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
 	}{
 		{
 			name:         "default medium uses temporary type",
-			wantContains: "create --size 8192 --name sb-sb1-data --type temporary",
+			wantContains: "create --size 8192 --name sb-rootfs-memory-cache --type temporary --role data",
 			invoke: func(s *HybridStore) error {
-				_, err := s.CreateDefaultMediumVolume(ctx, "sb1", "data", 0, 8192)
+				_, err := s.CreateDefaultMediumVolume(ctx, "rootfs", "memory-cache", 0, 8192)
 				return err
 			},
 		},
 		{
 			name:         "template build rootfs uses temporary type",
-			wantContains: "create --size 8192 --name tpl-tpl1-build-rootfs --type temporary",
+			wantContains: "create --size 8192 --name tpl-tpl1-build-rootfs --type temporary --role rootfs",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateTemplateBuildRootfs(ctx, "tpl1", 8192)
 				return err
@@ -2450,7 +2451,7 @@ func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
 		},
 		{
 			name:         "template memory uses template type from context",
-			wantContains: "create --size 8192 --name tpl-tpl1-memory --type template",
+			wantContains: "create --size 8192 --name tpl-tpl1-memory --type template --role memory",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeTemplate), "tpl1", 8192)
 				return err
@@ -2458,7 +2459,7 @@ func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
 		},
 		{
 			name:         "pause memory uses checkpoint type from context",
-			wantContains: "create --size 8192 --name tpl-pause1-memory --type checkpoint",
+			wantContains: "create --size 8192 --name tpl-pause1-memory --type checkpoint --role memory",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeCheckpoint), "pause1", 8192)
 				return err
@@ -2466,7 +2467,7 @@ func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
 		},
 		{
 			name:         "user snapshot memory uses snapshot type from context",
-			wantContains: "create --size 8192 --name tpl-snap1-memory --type snapshot",
+			wantContains: "create --size 8192 --name tpl-snap1-memory --type snapshot --role memory",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeSnapshot), "snap1", 8192)
 				return err
@@ -2474,7 +2475,7 @@ func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
 		},
 		{
 			name:         "explicit temporary type in context overrides fallback",
-			wantContains: "create --size 8192 --name tpl-zero1-memory --type temporary",
+			wantContains: "create --size 8192 --name tpl-zero1-memory --type temporary --role memory",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeTemporary), "zero1", 8192)
 				return err
@@ -2485,6 +2486,7 @@ func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store, calls := newFakeCubestorStore(t)
+			store.s3pool = true
 			if err := tc.invoke(store); err != nil {
 				t.Fatal(err)
 			}
@@ -2638,13 +2640,13 @@ func TestCubestorNVMeLifecycleUsesGenericCommandsAndConfig(t *testing.T) {
 	}
 
 	joined := strings.Join(calls, "\n")
-	for _, forbidden := range []string{" nbd ", " overlay ", "--dir "} {
+	for _, forbidden := range []string{" nbd ", " overlay ", "--dir ", "--role"} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("config-driven calls must use generic top-level commands, found %q in:\n%s", forbidden, joined)
 		}
 	}
 	for _, want := range []string{
-		"create --size 8388608 --name sb-nvme-vol",
+		"create --size 8388608 --name sb-nvme-vol --type temporary",
 		"attach --name sb-nvme-vol",
 		"devices",
 		"detach --name sb-nvme-vol",
@@ -3084,7 +3086,7 @@ func TestCubestorImmutableSourcePrepareLocks(t *testing.T) {
 		for i := 0; i < workers; i++ {
 			dest := fmt.Sprintf("sb-cold-%d-rootfs-gen0", i)
 			go func() {
-				_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+				_, err := store.clone(context.Background(), src, dest, cowKindSnapshot)
 				errs <- err
 			}()
 		}
@@ -3162,7 +3164,7 @@ func TestCubestorImmutableSourcePrepareLocks(t *testing.T) {
 		for i := 0; i < workers; i++ {
 			dest := fmt.Sprintf("sb-hot-%d-rootfs-gen0", i)
 			go func() {
-				_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+				_, err := store.clone(context.Background(), src, dest, cowKindSnapshot)
 				errs <- err
 			}()
 		}
@@ -3199,7 +3201,7 @@ func TestCubestorImmutableSourcePrepareLocks(t *testing.T) {
 			return origRun(ctx, bin, args...)
 		}
 
-		_, err := store.cloneWithOptions(context.Background(), src, "sb-del-rootfs-gen0", cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+		_, err := store.clone(context.Background(), src, "sb-del-rootfs-gen0", cowKindSnapshot)
 		if err == nil || !isCubestorObjectMissing(err) {
 			t.Fatalf("cloneWithOptions err = %v, want VOLUME_NOT_FOUND", err)
 		}
@@ -3238,7 +3240,7 @@ func TestCubestorImmutableSourcePrepareLocks(t *testing.T) {
 		firstCtx, cancelFirst := context.WithCancel(context.Background())
 		firstDone := make(chan error, 1)
 		go func() {
-			_, err := store.cloneWithOptions(firstCtx, src, "sb-first-rootfs-gen0", cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+			_, err := store.clone(firstCtx, src, "sb-first-rootfs-gen0", cowKindSnapshot)
 			firstDone <- err
 		}()
 
@@ -3253,7 +3255,7 @@ func TestCubestorImmutableSourcePrepareLocks(t *testing.T) {
 		for i := 0; i < 2; i++ {
 			dest := fmt.Sprintf("sb-waiter-%d-rootfs-gen0", i)
 			go func() {
-				_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+				_, err := store.clone(context.Background(), src, dest, cowKindSnapshot)
 				waiterDone <- err
 			}()
 		}
@@ -3319,7 +3321,7 @@ func TestCubestorImmutableSourcePrepareLocks(t *testing.T) {
 
 		done := make(chan error, 2)
 		go func() {
-			_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+			_, err := store.clone(context.Background(), src, dest, cowKindSnapshot)
 			done <- err
 		}()
 		select {
@@ -3329,7 +3331,7 @@ func TestCubestorImmutableSourcePrepareLocks(t *testing.T) {
 			t.Fatal("timed out waiting for first clone")
 		}
 		go func() {
-			_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+			_, err := store.clone(context.Background(), src, dest, cowKindSnapshot)
 			done <- err
 		}()
 
@@ -3801,4 +3803,103 @@ func TestCubestorStructuredJSONErrorMatching(t *testing.T) {
 			t.Fatal("device ownership must be preserved on stdout-only failure")
 		}
 	})
+}
+
+func TestCubestorRoleFlagsRequireExplicitS3Pool(t *testing.T) {
+	stubInitDefaultMediumDevice(t, func(string) error { return nil })
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := checkJFSMount
+	t.Cleanup(func() { checkJFSMount = previous })
+	for _, tc := range []struct {
+		name   string
+		config string
+		s3pool bool
+	}{
+		{name: "no config"},
+		{name: "overlay", config: "[backend]\ntype = overlay\n"},
+		{name: "local", config: "[backend]\ntype = local\n"},
+		{name: "implicit backend", config: "[backend]\npool-file = /tmp/pool\n"},
+		{name: "wrong section", config: "[common]\ntype = s3pool\n"},
+		{name: "explicit s3pool", config: "[backend]\ntype = \"s3pool\" # enable roles\n", s3pool: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, calls := newFakeCubestorStore(t)
+			cfg := CowCubestorUserConfig{
+				Enable:          true,
+				CubestorCLIPath: executable,
+				LocalDir:        fake.localDir,
+				SharedDir:       fake.sharedDir,
+			}
+			if tc.config != "" {
+				cfg.ConfigPath = filepath.Join(t.TempDir(), "cubestor.conf")
+				if err := os.WriteFile(cfg.ConfigPath, []byte(tc.config), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkJFSMount = func(path string) error {
+				if tc.s3pool {
+					t.Fatalf("s3pool does not require a JuiceFS mount: %s", path)
+				}
+				return nil
+			}
+			store, err := newCubestorStore(&Config{Cow: CowInlineConfig{Cubestor: cfg}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.run, store.readDevice = fake.run, fake.readDevice
+			cubestorTestImages(t, "tpl-base-rootfs", 8192, store.localDir, store.sharedDir)
+			// Even a data volume named "memory" must attach with its creation role.
+			if _, err := store.CreateDefaultMediumVolume(t.Context(), "a", "memory", 0, 8192); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CreateMemoryVolume(t.Context(), "a", 8192); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CreateSandboxRootfsFromTemplate(t.Context(), "memory-test", "base", 2, 8192); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ResolveSnapshotMemory(t.Context(), "opaque", cowKindSnapshot); err != nil {
+				t.Fatal(err)
+			}
+			var data, memory, rootfs string
+			if tc.s3pool {
+				data, memory, rootfs = " --role data", " --role memory", " --role rootfs"
+			}
+			for _, want := range []string{
+				"create --size 8192 --name sb-a-memory --type temporary" + data,
+				"attach" + data + " --name sb-a-memory",
+				"create --size 8192 --name tpl-a-memory --type snapshot" + memory,
+				"attach" + memory + " --name tpl-a-memory",
+				"clone --follow true --type temporary" + rootfs + " tpl-base-rootfs sb-memory-test-rootfs-gen2",
+				"attach" + rootfs + " --name sb-memory-test-rootfs-gen2",
+				"attach --readonly --reclaimable" + memory + " --name opaque",
+			} {
+				if !slices.Contains(*calls, want) {
+					t.Errorf("missing command %q in %v", want, *calls)
+				}
+			}
+		})
+	}
+}
+
+func TestCubestorRoleForObject(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		want       cubestorVolumeRole
+	}{
+		{"tpl-a-memory", cowKindSnapshot, cubestorRoleMemory},
+		{"tpl-memory-test-build-rootfs", cowKindVolume, cubestorRoleRootfs},
+		{"sb-sb1-rootfs-gen0", cowKindSnapshot, cubestorRoleRootfs},
+		{"sb-sb1-rootfs-gen0", cowKindVolume, cubestorRoleData},
+		{"sb-sb1-rootfs-genbad", cowKindSnapshot, cubestorRoleData},
+		{"sb-memory-a-rootfs-cache", cowKindVolume, cubestorRoleData},
+		{"sb-sb1-data", cowKindVolume, cubestorRoleData},
+	} {
+		if got := cubestorRoleForObject(tc.name, tc.kind); got != tc.want {
+			t.Errorf("role for %s (%s) = %q, want %q", tc.name, tc.kind, got, tc.want)
+		}
+	}
 }
