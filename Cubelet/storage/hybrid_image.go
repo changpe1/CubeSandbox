@@ -196,7 +196,7 @@ func (s *HybridStore) AcquireSharedImageVolume(ctx context.Context, name, sandbo
 	if s.image != nil && s.image.isClosed() {
 		return "", 0, "", errors.New("cubestor image pool closed")
 	}
-	att, err := s.attachWithPolicyAndIdentityLocked(ctx, name, true)
+	att, err := s.attachWithPolicyAndIdentityLocked(ctx, name, true, cubestorRoleData)
 	if err != nil {
 		return "", 0, "", err
 	}

@@ -61,6 +61,7 @@ type cubestorConfig struct {
 	ControlSocket   string
 	FrontendType    string
 	Listen          string
+	BackendType     string
 	LocalDir        string
 	SharedDir       string
 	HasSharedPlugin bool
@@ -382,7 +383,7 @@ func stripCubestorConfigComment(line string) string {
 
 // parseCubestorConfig parses the minimal subset of cubestor.conf needed by
 // Cubelet: [common] (control-socket), [frontend] (type, listen), and [backend]
-// (local-dir, shared-dir, shared plugins), aligning comment stripping, key
+// (type, local-dir, shared-dir, shared plugins), aligning comment stripping, key
 // normalization ('_' -> '-'), and default listen ports with Cubestor.
 func parseCubestorConfig(read func(string) ([]byte, error), path string) (cubestorConfig, error) {
 	var cfg cubestorConfig
@@ -421,6 +422,8 @@ func parseCubestorConfig(read func(string) ([]byte, error), path string) (cubest
 			}
 		case "backend":
 			switch key {
+			case "type":
+				cfg.BackendType = value
 			case "local-dir":
 				cfg.LocalDir = value
 			case "shared-dir":

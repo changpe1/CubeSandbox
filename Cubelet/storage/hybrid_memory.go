@@ -365,7 +365,7 @@ func (s *HybridStore) acquireMemory(ctx context.Context, name, sandbox, snapshot
 	if s.memory.isClosed() {
 		return "", 0, "", errors.New("cubestor memory pool closed")
 	}
-	att, err := s.attachWithPolicyAndIdentityLocked(ctx, name, true)
+	att, err := s.attachWithPolicyAndIdentityLocked(ctx, name, true, cubestorRoleMemory)
 	if err != nil {
 		return "", 0, "", err
 	}

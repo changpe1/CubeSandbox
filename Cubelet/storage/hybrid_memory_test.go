@@ -474,7 +474,7 @@ func TestHybridStoreCloneMissingSourceReturnsCowObjectMissing(t *testing.T) {
 			}
 			return nil, nil
 		}
-		_, err := s.cloneWithOptions(t.Context(), "tpl-missing-memory", "tpl-target-memory", cowKindSnapshot, false, false, CubestorVolumeTypeSnapshot)
+		_, err := s.cloneWithOptions(t.Context(), "tpl-missing-memory", "tpl-target-memory", cowKindSnapshot, false, false, CubestorVolumeTypeSnapshot, cubestorRoleMemory)
 		require.ErrorIs(t, err, ErrCowObjectMissing)
 		require.Contains(t, *calls, "prepare --name tpl-missing-memory --readonly --reclaimable")
 	})
@@ -490,7 +490,7 @@ func TestHybridStoreCloneMissingSourceReturnsCowObjectMissing(t *testing.T) {
 			}
 			return nil, nil
 		}
-		_, err := s.cloneWithOptions(t.Context(), "tpl-missing-memory", "tpl-target-memory", cowKindSnapshot, false, false, CubestorVolumeTypeSnapshot)
+		_, err := s.cloneWithOptions(t.Context(), "tpl-missing-memory", "tpl-target-memory", cowKindSnapshot, false, false, CubestorVolumeTypeSnapshot, cubestorRoleMemory)
 		require.ErrorIs(t, err, ErrCowObjectMissing)
 		require.NotContains(t, *calls, "prepare --name tpl-missing-memory --readonly --reclaimable")
 		require.Contains(t, *calls, "clone --type snapshot tpl-missing-memory tpl-target-memory")

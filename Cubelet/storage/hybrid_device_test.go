@@ -1252,7 +1252,7 @@ func TestCubestorFindDeviceAndAttachRejectHardIdentityErrors(t *testing.T) {
 				return nil, fmt.Errorf("unexpected %v", args)
 			}
 
-			dev, err := s.attachLocked(context.Background(), "vol-a")
+			dev, err := s.attachLocked(context.Background(), "vol-a", cubestorRoleData)
 			if err == nil || dev != "" {
 				t.Fatalf("attachLocked must fail on %s error, got (%q, %v)", tc.name, dev, err)
 			}
@@ -1290,7 +1290,7 @@ func TestCubestorFindDeviceAndAttachRejectHardIdentityErrors(t *testing.T) {
 			}
 			return nil, fmt.Errorf("unexpected %v", args)
 		}
-		dev, err := s.attachLocked(context.Background(), "vol-a")
+		dev, err := s.attachLocked(context.Background(), "vol-a", cubestorRoleData)
 		if err == nil || dev != "" {
 			t.Fatalf("attachLocked must fail on mismatched binding, got (%q, %v)", dev, err)
 		}
@@ -1537,7 +1537,7 @@ shared_dir = %s # shared dir
 		}
 		return nil, fmt.Errorf("unexpected %v", args)
 	}
-	dev, err := store.attachLocked(context.Background(), "vol-min")
+	dev, err := store.attachLocked(context.Background(), "vol-min", cubestorRoleData)
 	if err != nil || dev != "/dev/nbd0" {
 		t.Fatalf("attachLocked minimal nbd = (%q, %v), want (/dev/nbd0, nil)", dev, err)
 	}

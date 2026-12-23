@@ -161,6 +161,7 @@ type cubestorCommandRunner func(context.Context, string, ...string) ([]byte, err
 type HybridStore struct {
 	cubestorCLIPath string
 	configPath      string
+	s3pool          bool
 	socketPath      string
 	listenEndpoint  string
 	controlSocket   string
@@ -320,7 +321,10 @@ func newCubestorStore(cfg *Config) (*HybridStore, error) {
 		sharedDir = filepath.Join(stripStoragePluginDataDir(cfg.DataPath), cow.BackendCubestor, "share")
 	}
 	dirsToCreate := []string{localDir}
-	if !parsedCfg.HasSharedPlugin {
+	// Only an explicit [backend] type opts into s3pool. It has no JuiceFS
+	// shared directory, and older cubestorcli versions reject --role.
+	s3pool := parsedCfg.BackendType == "s3pool"
+	if !s3pool && !parsedCfg.HasSharedPlugin {
 		if err := checkJFSMount(sharedDir); err != nil {
 			return nil, fmt.Errorf("cubestor shared storage is not mounted: %w", err)
 		}
@@ -342,6 +346,7 @@ func newCubestorStore(cfg *Config) (*HybridStore, error) {
 	store := &HybridStore{
 		cubestorCLIPath: resolved,
 		configPath:      configPath,
+		s3pool:          s3pool,
 		socketPath:      socketPath,
 		listenEndpoint:  parsedCfg.listenEndpoint(),
 		controlSocket:   parsedCfg.controlEndpoint(),
@@ -491,7 +496,24 @@ func cubestorVolumeTypeFromContext(ctx context.Context, fallback string) string 
 	return fallback
 }
 
-func (s *HybridStore) createWithType(ctx context.Context, name string, sizeBytes uint64, kind, volumeType string) (*cowVolume, error) {
+// Role describes the contents, independently of the CoW kind (volume or
+// snapshot) and reclaim priority (--type).
+type cubestorVolumeRole string
+
+const (
+	cubestorRoleData   cubestorVolumeRole = "data"
+	cubestorRoleRootfs cubestorVolumeRole = "rootfs"
+	cubestorRoleMemory cubestorVolumeRole = "memory"
+)
+
+func (s *HybridStore) appendRole(args []string, role cubestorVolumeRole) []string {
+	if !s.s3pool {
+		return args
+	}
+	return append(args, "--role", string(role))
+}
+
+func (s *HybridStore) createWithType(ctx context.Context, name string, sizeBytes uint64, kind, volumeType string, role cubestorVolumeRole) (*cowVolume, error) {
 	if err := validateCubestorName(name); err != nil {
 		return nil, err
 	}
@@ -526,6 +548,7 @@ func (s *HybridStore) createWithType(ctx context.Context, name string, sizeBytes
 		"--name", name,
 		"--type", volumeType,
 	}
+	createArgs = s.appendRole(createArgs, role)
 	if s.verifyCRC {
 		createArgs = append(createArgs, "--verify")
 	}
@@ -535,7 +558,7 @@ func (s *HybridStore) createWithType(ctx context.Context, name string, sizeBytes
 		}
 		return nil, err
 	}
-	dev, err := s.attachLocked(ctx, name)
+	dev, err := s.attachLocked(ctx, name, role)
 	if err != nil {
 		cleanupErr := s.deleteLocked(context.Background(), name)
 		return nil, errors.Join(err, cleanupErr)
@@ -615,7 +638,7 @@ func (s *HybridStore) ensureImmutableSource(ctx context.Context, source string) 
 	return nil
 }
 
-func (s *HybridStore) cloneWithOptions(ctx context.Context, source, destination, kind string, follow, readOnly bool, volumeType string) (*cowVolume, error) {
+func (s *HybridStore) cloneWithOptions(ctx context.Context, source, destination, kind string, follow, readOnly bool, volumeType string, role cubestorVolumeRole) (*cowVolume, error) {
 	if err := validateCubestorName(source); err != nil {
 		return nil, err
 	}
@@ -727,7 +750,9 @@ func (s *HybridStore) cloneWithOptions(ctx context.Context, source, destination,
 	if readOnly {
 		cloneArgs = append(cloneArgs, "--readonly")
 	}
-	cloneArgs = append(cloneArgs, "--type", volumeType, source, destination)
+	cloneArgs = append(cloneArgs, "--type", volumeType)
+	cloneArgs = s.appendRole(cloneArgs, role)
+	cloneArgs = append(cloneArgs, source, destination)
 	if _, err := s.command(ctx, cloneArgs...); err != nil {
 		if isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists) {
 			return nil, fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, destination, kind)
@@ -760,7 +785,7 @@ func (s *HybridStore) cloneWithOptions(ctx context.Context, source, destination,
 
 func (s *HybridStore) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
 	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
-	volume, err := s.createWithType(ctx, name, sizeBytes, cowKindVolume, CubestorVolumeTypeTemporary)
+	volume, err := s.createWithType(ctx, name, sizeBytes, cowKindVolume, CubestorVolumeTypeTemporary, cubestorRoleData)
 	if err != nil {
 		return nil, err
 	}
@@ -777,7 +802,7 @@ func (s *HybridStore) CreateSandboxRootfsFromTemplate(ctx context.Context, sandb
 
 func (s *HybridStore) RollbackDeriveNewGen(ctx context.Context, sandboxID, sourceName string, gen uint32, desiredSizeBytes uint64) (*cowVolume, error) {
 	name := fmt.Sprintf("sb-%s-rootfs-gen%d", sandboxID, gen)
-	volume, err := s.cloneWithOptions(ctx, sourceName, name, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+	volume, err := s.cloneWithOptions(ctx, sourceName, name, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary, cubestorRoleRootfs)
 	if err != nil {
 		return nil, err
 	}
@@ -790,7 +815,7 @@ func (s *HybridStore) RollbackDeriveNewGen(ctx context.Context, sandboxID, sourc
 		volume.SizeBytes = resizedBytes
 		volume.Resized = true
 	}
-	dev, err := s.ResolveDevPath(ctx, name, cowKindSnapshot)
+	dev, err := s.resolveDevPath(ctx, name, cowKindSnapshot, false, cubestorRoleRootfs)
 	if err != nil {
 		cleanupErr := s.DeleteByKind(context.Background(), name, cowKindSnapshot)
 		return nil, errors.Join(err, cleanupErr)
@@ -841,7 +866,7 @@ func (s *HybridStore) CreateTemplateBuildRootfs(ctx context.Context, templateID 
 	if err := s.DeleteByKind(ctx, name, cowKindVolume); err != nil {
 		return nil, fmt.Errorf("clear stale cubestor build rootfs %s: %w", name, err)
 	}
-	volume, err := s.createWithType(ctx, name, sizeBytes, cowKindVolume, CubestorVolumeTypeTemporary)
+	volume, err := s.createWithType(ctx, name, sizeBytes, cowKindVolume, CubestorVolumeTypeTemporary, cubestorRoleRootfs)
 	if err != nil {
 		return nil, err
 	}
@@ -890,7 +915,7 @@ func (s *HybridStore) CommitTemplateRootfs(ctx context.Context, sourceName, temp
 	// Do not follow the ephemeral build rootfs: on legacy capture paths the
 	// build VM resumes before this commit runs, and the build rootfs is
 	// removed immediately after template creation anyway.
-	volume, err := s.cloneWithOptions(ctx, sourceName, destination, cowKindSnapshot, false, true, CubestorVolumeTypeTemplate)
+	volume, err := s.cloneWithOptions(ctx, sourceName, destination, cowKindSnapshot, false, true, CubestorVolumeTypeTemplate, cubestorRoleRootfs)
 	if err != nil {
 		return nil, err
 	}
@@ -917,12 +942,12 @@ func (s *HybridStore) CommitSnapshotRootfs(ctx context.Context, sourceName, snap
 		defaultType = CubestorVolumeTypeCheckpoint
 	}
 	volumeType := cubestorVolumeTypeFromContext(ctx, defaultType)
-	return s.cloneWithOptions(ctx, sourceName, cowTemplateRootfsName(snapshotID), cowKindSnapshot, follow, true, volumeType)
+	return s.cloneWithOptions(ctx, sourceName, cowTemplateRootfsName(snapshotID), cowKindSnapshot, follow, true, volumeType, cubestorRoleRootfs)
 }
 
 func (s *HybridStore) CreateMemoryVolume(ctx context.Context, templateID string, sizeBytes uint64) (*cowVolume, error) {
 	volumeType := cubestorVolumeTypeFromContext(ctx, CubestorVolumeTypeSnapshot)
-	v, err := s.createWithType(ctx, cowTemplateMemoryName(templateID), sizeBytes, cowKindVolume, volumeType)
+	v, err := s.createWithType(ctx, cowTemplateMemoryName(templateID), sizeBytes, cowKindVolume, volumeType, cubestorRoleMemory)
 	if err != nil {
 		return nil, err
 	}
@@ -943,7 +968,7 @@ func (s *HybridStore) CreateMemoryVolume(ctx context.Context, templateID string,
 // publish it -- see the note there.
 func (s *HybridStore) CommitTemplateMemory(ctx context.Context, sourceName, templateID string, sizeBytes uint64) (*cowVolume, error) {
 	volumeType := cubestorVolumeTypeFromContext(ctx, CubestorVolumeTypeSnapshot)
-	volume, err := s.cloneWithOptions(ctx, sourceName, cowTemplateMemoryName(templateID), cowKindSnapshot, true, false, volumeType)
+	volume, err := s.cloneWithOptions(ctx, sourceName, cowTemplateMemoryName(templateID), cowKindSnapshot, true, false, volumeType, cubestorRoleMemory)
 	if err != nil {
 		return nil, err
 	}
@@ -952,7 +977,7 @@ func (s *HybridStore) CommitTemplateMemory(ctx context.Context, sourceName, temp
 		cleanupErr := s.DeleteByKind(context.Background(), volume.VolumeName, volume.Kind)
 		return nil, errors.Join(resizeErr, cleanupErr)
 	}
-	dev, err := s.ResolveDevPath(ctx, volume.VolumeName, volume.Kind)
+	dev, err := s.resolveDevPath(ctx, volume.VolumeName, volume.Kind, false, cubestorRoleMemory)
 	if err != nil {
 		cleanupErr := s.DeleteByKind(context.Background(), volume.VolumeName, volume.Kind)
 		return nil, errors.Join(err, cleanupErr)
@@ -1140,20 +1165,44 @@ func (s *HybridStore) ResolveSnapshotMemory(ctx context.Context, name, kind stri
 	}
 	restoreUnlock := s.restoreLocks.lock(name)
 	defer restoreUnlock()
-	return s.attachWithPolicyLocked(ctx, name, true)
+	return s.attachWithPolicyLocked(ctx, name, true, cubestorRoleMemory)
+}
+
+// Generic device lookups have only the stored name and CoW kind. Match
+// canonical names, never role-like words inside a user-defined ID.
+func cubestorRoleForObject(name, kind string) cubestorVolumeRole {
+	if strings.HasPrefix(name, "tpl-") {
+		switch {
+		case strings.HasSuffix(name, "-memory"):
+			return cubestorRoleMemory
+		case strings.HasSuffix(name, "-rootfs"):
+			return cubestorRoleRootfs
+		}
+	}
+	if strings.HasPrefix(name, "sb-") {
+		if strings.HasSuffix(name, "-memory") {
+			return cubestorRoleMemory
+		}
+		if i := strings.LastIndex(name, "-rootfs-gen"); kind == cowKindSnapshot && i > len("sb-") {
+			if _, err := strconv.ParseUint(name[i+len("-rootfs-gen"):], 10, 32); err == nil {
+				return cubestorRoleRootfs
+			}
+		}
+	}
+	return cubestorRoleData
 }
 
 // ResolveReadOnlyDevPath marks newly materialized caches after the daemon
 // locks the export. Existing overlays may still contain unpublished writes.
 func (s *HybridStore) ResolveReadOnlyDevPath(ctx context.Context, name, kind string) (string, error) {
-	return s.resolveDevPath(ctx, name, kind, true)
+	return s.resolveDevPath(ctx, name, kind, true, cubestorRoleForObject(name, kind))
 }
 
 func (s *HybridStore) ResolveDevPath(ctx context.Context, name, kind string) (string, error) {
-	return s.resolveDevPath(ctx, name, kind, false)
+	return s.resolveDevPath(ctx, name, kind, false, cubestorRoleForObject(name, kind))
 }
 
-func (s *HybridStore) resolveDevPath(ctx context.Context, name, kind string, readOnlyCache bool) (string, error) {
+func (s *HybridStore) resolveDevPath(ctx context.Context, name, kind string, readOnlyCache bool, role cubestorVolumeRole) (string, error) {
 	if err := validateCubestorName(name); err != nil {
 		return "", err
 	}
@@ -1177,24 +1226,24 @@ func (s *HybridStore) resolveDevPath(ctx context.Context, name, kind string, rea
 
 	unlock := s.nameLocks.lock(name)
 	defer unlock()
-	return s.attachWithPolicyLocked(ctx, name, readOnlyCache)
+	return s.attachWithPolicyLocked(ctx, name, readOnlyCache, role)
 }
 
 // attachLocked attaches name and returns its device path, reusing an existing
 // attachment. The caller must hold s.nameLocks for name; that lock is what
 // makes "look for an existing device, else attach" atomic, so two concurrent
 // resolves of the same export cannot both attach it.
-func (s *HybridStore) attachLocked(ctx context.Context, name string) (string, error) {
-	return s.attachWithPolicyLocked(ctx, name, false)
+func (s *HybridStore) attachLocked(ctx context.Context, name string, role cubestorVolumeRole) (string, error) {
+	return s.attachWithPolicyLocked(ctx, name, false, role)
 }
 
-func (s *HybridStore) attachWithPolicyLocked(ctx context.Context, name string, readOnlyCache bool) (string, error) {
-	att, err := s.attachWithPolicyAndIdentityLocked(ctx, name, readOnlyCache)
+func (s *HybridStore) attachWithPolicyLocked(ctx context.Context, name string, readOnlyCache bool, role cubestorVolumeRole) (string, error) {
+	att, err := s.attachWithPolicyAndIdentityLocked(ctx, name, readOnlyCache, role)
 	return att.path, err
 }
 
 // Only a new, verified attachment may be retired if recording its first ref fails.
-func (s *HybridStore) attachWithPolicyAndIdentityLocked(ctx context.Context, name string, readOnlyCache bool) (cubestorAttachment, error) {
+func (s *HybridStore) attachWithPolicyAndIdentityLocked(ctx context.Context, name string, readOnlyCache bool, role cubestorVolumeRole) (cubestorAttachment, error) {
 	if att, err := s.findDeviceWithIdentity(ctx, name); err != nil || att.path != "" {
 		return att, err
 	}
@@ -1210,6 +1259,7 @@ func (s *HybridStore) attachWithPolicyAndIdentityLocked(ctx context.Context, nam
 			return att, fmt.Errorf("stat cubestor object %s: %w", name, err)
 		}
 	}
+	args = s.appendRole(args, role)
 	args = append(args, "--name", name)
 	// Rediscover on failure: an attachment may still exist.
 	s.devMu.Lock()
