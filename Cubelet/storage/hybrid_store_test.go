@@ -3806,7 +3806,7 @@ func TestCubestorStructuredJSONErrorMatching(t *testing.T) {
 }
 
 func TestCubestorRoleFlagsRequireExplicitS3Pool(t *testing.T) {
-	stubInitDefaultMediumDevice(t, func(string) error { return nil })
+	stubInitDefaultMediumDevice(t, func(context.Context, string) error { return nil })
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

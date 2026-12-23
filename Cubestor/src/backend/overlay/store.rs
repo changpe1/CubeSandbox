@@ -6568,6 +6568,7 @@ impl Session for ExportSession {
             can_fast_zero: writable,
             can_extents: true,
             can_multi_conn: true,
+            can_discard: false,
         }
     }
 

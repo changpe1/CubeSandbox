@@ -527,7 +527,8 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
                     }
                 }
 
-                let (session, info) = match open_export(backend, name, server_readonly, max_io_size) {
+                let (session, info) = match open_export(backend, name, server_readonly, max_io_size)
+                {
                     Ok(s) => s,
                     Err(e) => {
                         send_option_err(stream, option, nbd_open_reply_error(e.errno), &e.message)?;
@@ -1221,12 +1222,14 @@ mod tests {
     #[test]
     fn info_and_go_negotiate_session_block_sizes() {
         use crate::backend::local::{self, LocalBackend};
-        let root = std::env::temp_dir().join(format!("cubestor-nbd-geometry-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("cubestor-nbd-geometry-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         local::create(&root, "disk", 65536, 0, 4096).unwrap();
         let backend = LocalBackend::open(&root, false).unwrap();
         check_block_sizes(&backend, 512);
         std::fs::remove_dir_all(root).unwrap();
+        check_block_sizes(&crate::frontend::tests::TestPool::new(65536), 4096);
     }
 
     fn check_block_sizes(backend: &dyn Backend, minimum: u32) {
@@ -1244,10 +1247,13 @@ mod tests {
                 client.write_all(&4u32.to_be_bytes()).unwrap();
                 client.write_all(b"disk").unwrap();
                 client.write_all(&1u16.to_be_bytes()).unwrap();
-                client.write_all(&NBD_INFO_BLOCK_SIZE.to_be_bytes()).unwrap();
+                client
+                    .write_all(&NBD_INFO_BLOCK_SIZE.to_be_bytes())
+                    .unwrap();
             }
             client.shutdown(Shutdown::Write).unwrap();
-            let export = negotiate_newstyle_with_max_io(&mut server, backend, false, limit).unwrap();
+            let export =
+                negotiate_newstyle_with_max_io(&mut server, backend, false, limit).unwrap();
             drop(server);
             let mut banner = [0; 18];
             client.read_exact(&mut banner).unwrap();

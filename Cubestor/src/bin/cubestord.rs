@@ -75,7 +75,11 @@ fn install_signal_handlers() -> Result<OwnedFd, String> {
     Ok(read_fd)
 }
 
-fn wait_for_signal(sig_read: &OwnedFd) {
+fn wait_for_signal(sig_read: &OwnedFd, backend: &dyn cubestor::core::Backend) {
+    let timeout = backend
+        .maintenance_interval_ms()
+        .and_then(|ms| i32::try_from(ms).ok())
+        .unwrap_or(-1);
     let mut pfd = libc::pollfd {
         fd: sig_read.as_raw_fd(),
         events: libc::POLLIN,
@@ -84,7 +88,11 @@ fn wait_for_signal(sig_read: &OwnedFd) {
     loop {
         pfd.revents = 0;
         // SAFETY: `&mut pfd` points to 1 valid `pollfd` struct.
-        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if rc == 0 {
+            backend.maintain();
+            continue;
+        }
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -218,7 +226,7 @@ impl Drop for StartupSignalGuard {
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 cubestord --config FILE [--frontend nvme|nbd|ublk] [--backend overlay|local] [overrides]\n\
+         \x20 cubestord --config FILE [--frontend nvme|nbd|ublk] [--backend overlay|local|s3pool] [overrides]\n\
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend overlay --local-dir DIR --shared-dir DIR\n\
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\
@@ -708,9 +716,9 @@ fn run() -> Result<i32, String> {
     }
 
     let exit_code = if let Some(ref cmd) = runtime.run_cmd {
-        run_command(cmd, &server.run_env(), &sig_read)?
+        run_command(cmd, &server.run_env(), &sig_read, backend.as_ref())?
     } else {
-        wait_for_signal(&sig_read);
+        wait_for_signal(&sig_read, backend.as_ref());
         0
     };
 
@@ -731,6 +739,7 @@ fn run_command(
     cmd: &str,
     env_vars: &[(&'static str, String)],
     sig_read: &OwnedFd,
+    backend: &dyn cubestor::core::Backend,
 ) -> Result<i32, String> {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(cmd);
@@ -754,8 +763,12 @@ fn run_command(
         .spawn()
         .map_err(|e| format!("failed to run '{cmd}': {e}"))?;
     let pidfd = open_pidfd(child.id());
+    let maintain_ms = backend
+        .maintenance_interval_ms()
+        .and_then(|ms| i32::try_from(ms).ok())
+        .unwrap_or(-1);
     // Without pidfd support, periodically check whether the child has exited.
-    let (nfds, timeout) = if pidfd.is_some() { (2, -1) } else { (1, 200) };
+    let nfds = if pidfd.is_some() { 2 } else { 1 };
     loop {
         let mut pfds = [
             libc::pollfd {
@@ -769,11 +782,19 @@ fn run_command(
                 revents: 0,
             },
         ];
+        let timeout = if pidfd.is_some() {
+            maintain_ms
+        } else {
+            capped_timeout(maintain_ms, 200)
+        };
         // SAFETY: `pfds` contains `nfds` (1 or 2) valid `pollfd` entries.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
         if rc == 0 {
-            if let Some(code) = reap_if_exited(&mut child)? {
-                return Ok(code);
+            backend.maintain();
+            if pidfd.is_none() {
+                if let Some(code) = reap_if_exited(&mut child)? {
+                    return Ok(code);
+                }
             }
             continue;
         }
@@ -790,6 +811,14 @@ fn run_command(
             let status = child.wait().map_err(|e| format!("wait: {e}"))?;
             return Ok(exit_code(status));
         }
+    }
+}
+
+fn capped_timeout(maintain_ms: i32, cap_ms: i32) -> i32 {
+    if maintain_ms < 0 {
+        cap_ms
+    } else {
+        maintain_ms.min(cap_ms)
     }
 }
 

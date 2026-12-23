@@ -705,7 +705,9 @@ pub fn run_job(controller: &Controller, job: IoJob) -> Step {
 fn xfer(controller: &Controller, sqe: &[u8; 64]) -> Result<(u64, u32), u16> {
     let slba = u64::from(u32_at(sqe, 40)) | (u64::from(u32_at(sqe, 44)) << 32);
     let nlb = (u32_at(sqe, 48) & 0xffff) + 1;
-    let len = nlb.checked_mul(controller.block_size).ok_or(INVALID_FIELD)?;
+    let len = nlb
+        .checked_mul(controller.block_size)
+        .ok_or(INVALID_FIELD)?;
     if len == 0 || len as usize > controller.max_transfer {
         return Err(INVALID_FIELD);
     }
