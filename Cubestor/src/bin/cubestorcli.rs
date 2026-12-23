@@ -6746,9 +6746,14 @@ fn try_nbd_handshake_go(
                 eflags = u16::from_be_bytes([body[10], body[11]]);
             } else if info == NBD_INFO_BLOCK_SIZE && body.len() >= 14 {
                 let minimum = u32::from_be_bytes(body[2..6].try_into().unwrap());
-                if matches!(minimum, 512 | 1024 | 2048 | 4096) {
-                    blocksize = minimum;
+                if !minimum.is_power_of_two() || minimum > 4096 {
+                    return Err((
+                        Some(ErrorCode::InvalidArgument),
+                        libc::EINVAL,
+                        format!("unsupported NBD minimum block size {minimum}"),
+                    ));
                 }
+                blocksize = minimum.max(512);
                 let maximum = u32::from_be_bytes(body[10..14].try_into().unwrap());
                 if maximum > 0 && maximum != u32::MAX {
                     max_block = Some(maximum);
@@ -9903,6 +9908,31 @@ fn detach_ublk_by_name(
     matched
 }
 
+fn nbd_attach_blocksize(
+    size: u64,
+    minimum: u32,
+    maximum: Option<u32>,
+    requested: Option<&str>,
+) -> Result<u32, String> {
+    let block = match requested {
+        None => minimum,
+        Some(arg) => match parse_size(arg) {
+            Ok(v) if matches!(v, 512 | 1024 | 2048 | 4096) => v as u32,
+            _ => return Err("blocksize must be 512, 1024, 2048, or 4096".into()),
+        },
+    };
+    if block < minimum || !block.is_multiple_of(minimum) {
+        return Err(format!("blocksize must be a multiple of the export minimum ({minimum})"));
+    }
+    if maximum.is_some_and(|max| block > max) {
+        return Err("blocksize exceeds the export maximum".into());
+    }
+    if !size.is_multiple_of(u64::from(block)) {
+        return Err("export size is not a multiple of the block size".into());
+    }
+    Ok(block)
+}
+
 fn cmd_attach(args: &[String]) {
     let mut listen: Option<&str> = None;
     let mut control_arg: Option<&str> = None;
@@ -9948,7 +9978,7 @@ fn cmd_attach(args: &[String]) {
     );
 
     let mut attempt = 0u8;
-    let (sock0, size, eflags, negotiated_blocksize, max_block) = loop {
+    let (sock0, size, eflags, minimum, max_block) = loop {
         let materialized = prepare_attach_for_listen(listen, export).is_some();
         let mut sock = connect_endpoint(listen);
         match try_nbd_handshake_go(&mut sock, export) {
@@ -9963,21 +9993,13 @@ fn cmd_attach(args: &[String]) {
             Err((None, errno, msg)) => die_errno(errno, msg),
         }
     };
-    let mut blocksize = negotiated_blocksize;
-    if let Some(barg) = block_arg {
-        let b = match parse_size(barg) {
-            Ok(v) if matches!(v, 512 | 1024 | 2048 | 4096) => v as u32,
-            _ => {
-                drop(sock0);
-                die("blocksize must be 512, 1024, 2048, or 4096");
-            }
-        };
-        blocksize = b;
-        if size % (blocksize as u64) != 0 {
+    let blocksize = match nbd_attach_blocksize(size, minimum, max_block, block_arg) {
+        Ok(block) => block,
+        Err(msg) => {
             drop(sock0);
-            die("export size is not a multiple of the block size");
+            die(&msg);
         }
-    }
+    };
     let effective_queues = match resolve_nbd_multi_conn_queues(want_queues, explicit_queues, eflags)
     {
         Ok(n) => n,
@@ -9988,7 +10010,7 @@ fn cmd_attach(args: &[String]) {
     };
     let mut socks = Vec::with_capacity(usize::from(effective_queues));
     socks.push(sock0);
-    let first_meta = (size, eflags, negotiated_blocksize, max_block);
+    let first_meta = (size, eflags, minimum, max_block);
     for _ in 1..effective_queues {
         let mut extra = connect_endpoint(listen);
         match try_nbd_handshake_go(&mut extra, export) {
@@ -13166,6 +13188,18 @@ mod tests {
         let path = dir.join("cubestor.conf");
         fs::write(&path, body).expect("write temp config");
         path
+    }
+
+    #[test]
+    fn nbd_blocksize_override_respects_negotiated_geometry() {
+        for arg in ["512", "1024", "2048"] {
+            assert!(nbd_attach_blocksize(8192, 4096, None, Some(arg)).is_err());
+        }
+        assert_eq!(nbd_attach_blocksize(8192, 4096, None, None).unwrap(), 4096);
+        assert_eq!(nbd_attach_blocksize(8192, 512, None, None).unwrap(), 512);
+        assert_eq!(nbd_attach_blocksize(8192, 512, None, Some("4096")).unwrap(), 4096);
+        assert!(nbd_attach_blocksize(8192, 512, Some(2048), Some("4096")).is_err());
+        assert!(nbd_attach_blocksize(4608, 512, None, Some("4096")).is_err());
     }
 
     #[test]

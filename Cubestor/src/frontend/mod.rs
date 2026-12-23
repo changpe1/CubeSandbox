@@ -21,6 +21,21 @@ pub mod ublk;
 pub const DEFAULT_FRONTEND_IO_QUEUES: u16 = 4;
 pub const MAX_FRONTEND_IO_QUEUES: u16 = 128;
 
+/// Never round the backend's logical block size or truncate a partial last block.
+fn validate_geometry(virtual_size: u64, min_block: u32, max_io: u32) -> Result<(), String> {
+    if min_block < 512 || !min_block.is_power_of_two() || min_block > max_io {
+        return Err(format!(
+            "invalid logical block size {min_block} (maximum I/O {max_io})"
+        ));
+    }
+    if virtual_size == 0 || !virtual_size.is_multiple_of(u64::from(min_block)) {
+        return Err(format!(
+            "volume size {virtual_size} must be a positive multiple of {min_block} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// Number of online CPUs reported by the kernel (always at least 1).
 pub fn online_cpus() -> usize {
     // SAFETY: `sysconf(_SC_NPROCESSORS_ONLN)` is a read-only POSIX query with no pointer arguments.
@@ -59,5 +74,13 @@ mod tests {
         assert_eq!(max_io_queues_for(0, 16), 1);
         assert_eq!(max_io_queues_for(16, 0), 1);
         assert_eq!(max_io_queues_for(2048, 2048), MAX_FRONTEND_IO_QUEUES);
+    }
+
+    #[test]
+    fn rejects_invalid_logical_geometry() {
+        for (size, block) in [(0, 512), (4096, 0), (4096, 256), (3072, 1536), (4608, 4096)] {
+            assert!(super::validate_geometry(size, block, 65536).is_err());
+        }
+        assert!(super::validate_geometry(4096, 4096, 2048).is_err());
     }
 }

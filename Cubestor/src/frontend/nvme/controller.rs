@@ -53,6 +53,7 @@ pub struct Controller {
     pub hostnqn: String,
     pub session: Option<Arc<dyn Session>>,
     pub blocks: u64,
+    pub block_size: u32,
     pub writable: bool,
     pub max_transfer: usize,
     pub alive: AtomicBool,
@@ -167,8 +168,8 @@ impl Target {
             };
         }
         let discovery = subsys == DISCOVERY_NQN;
-        let (export, session, blocks, writable) = if discovery {
-            (String::new(), None, 0, false)
+        let (export, session, blocks, block_size, writable) = if discovery {
+            (String::new(), None, 0, 0, false)
         } else {
             let Some(export) = export_from_nqn(subsys) else {
                 return ConnectResult {
@@ -181,7 +182,12 @@ impl Target {
             match self.backend.open(export, self.readonly) {
                 Ok(session) => {
                     let info = session.info();
-                    if info.virtual_size % 512 != 0 {
+                    if let Err(err) = crate::frontend::validate_geometry(
+                        info.virtual_size,
+                        info.min_block,
+                        info.max_block.min(self.max_transfer as u32),
+                    ) {
+                        observe::info(format_args!("nvme open {export} failed: {err}"));
                         return ConnectResult {
                             cid,
                             status: 0x2 | 0x4000,
@@ -189,9 +195,14 @@ impl Target {
                             queue: None,
                         };
                     }
-                    let writable = info.writable;
-                    let blocks = info.virtual_size / 512;
-                    (export.to_string(), Some(session), blocks, writable)
+                    let blocks = info.virtual_size / u64::from(info.min_block);
+                    (
+                        export.to_string(),
+                        Some(session),
+                        blocks,
+                        info.min_block,
+                        info.writable,
+                    )
                 }
                 Err(err) => {
                     observe::info(format_args!("nvme open {export} failed: {err}"));
@@ -236,6 +247,7 @@ impl Target {
             hostnqn: host.to_string(),
             session,
             blocks,
+            block_size,
             writable,
             max_transfer: self.max_transfer,
             alive: AtomicBool::new(true),
