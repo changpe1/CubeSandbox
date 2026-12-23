@@ -112,6 +112,22 @@ fn binding_roundtrip_and_name_parsers() {
 }
 
 #[test]
+fn logical_blocks_do_not_change_ublk_sector_units() {
+    let params = |size, block| {
+        compute_params(size, block, 4096, 65536, false, true, true, true)
+    };
+    for block in [512, 4096] {
+        let p = params(65536, block).unwrap();
+        assert_eq!(1u32 << p.basic.logical_bs_shift, block);
+        assert_eq!(1u32 << p.basic.io_min_shift, block);
+        assert_eq!(p.basic.dev_sectors, 128);
+        assert_eq!(p.basic.max_sectors, 128);
+    }
+    assert!(params(4608, 4096).is_err());
+    assert!(params(4096, 0).is_err());
+}
+
+#[test]
 fn compute_params_clamps_large_physical_block_size() {
     let p = compute_params(
         64 * 1024 * 1024,

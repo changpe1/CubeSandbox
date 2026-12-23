@@ -294,8 +294,24 @@ fn open_export(
     backend: &dyn Backend,
     name: &str,
     readonly: bool,
-) -> crate::core::Result<Arc<dyn Session>> {
-    backend.open(name, readonly)
+    max_io_size: Option<u32>,
+) -> crate::core::Result<(Arc<dyn Session>, SessionInfo)> {
+    let session = backend.open(name, readonly)?;
+    let mut info = session.info();
+    info.max_block = info.max_block.min(max_io_size.unwrap_or(u32::MAX));
+    // NBD allows minimum blocks up to 64 KiB and reserves 0xffffffff for no limit.
+    crate::frontend::validate_geometry(
+        info.virtual_size,
+        info.min_block,
+        info.max_block.min(64 * 1024),
+    )
+    .map_err(crate::core::Error::einval)?;
+    if info.max_block != u32::MAX {
+        info.max_block -= info.max_block % info.min_block;
+    }
+    let preferred = info.preferred_block.clamp(info.min_block, info.max_block);
+    info.preferred_block = 1 << preferred.ilog2();
+    Ok((session, info))
 }
 
 fn nbd_open_reply_error(errno: i32) -> u32 {
@@ -418,9 +434,8 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
                 if meta_export_name.as_deref() != Some(name) {
                     meta_context_base_allocation = false;
                 }
-                let session = open_export(backend, name, server_readonly)
+                let (session, info) = open_export(backend, name, server_readonly, max_io_size)
                     .map_err(|e| io::Error::other(e.message))?;
-                let info = session.info();
                 let size = info.virtual_size;
                 let eflags = build_eflags(&info, structured_replies);
 
@@ -438,7 +453,7 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
                     eflags,
                     structured_replies,
                     meta_context_base_allocation,
-                    max_io_size,
+                    max_io_size: (info.max_block != u32::MAX).then_some(info.max_block),
                 }));
             }
 
@@ -512,17 +527,15 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
                     }
                 }
 
-                let session = match open_export(backend, name, server_readonly) {
+                let (session, info) = match open_export(backend, name, server_readonly, max_io_size) {
                     Ok(s) => s,
                     Err(e) => {
                         send_option_err(stream, option, nbd_open_reply_error(e.errno), &e.message)?;
                         continue;
                     }
                 };
-                let info = session.info();
                 let size = info.virtual_size;
                 let eflags = build_eflags(&info, structured_replies);
-                let preferred = info.preferred_block;
 
                 let mut exp_info = [0u8; 12];
                 exp_info[0..2].copy_from_slice(&NBD_INFO_EXPORT.to_be_bytes());
@@ -532,8 +545,8 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
 
                 for i in 0..nr_infos {
                     let off = 6 + name_len + 2 * i;
-                    let info = u16::from_be_bytes([data[off], data[off + 1]]);
-                    match info {
+                    let kind = u16::from_be_bytes([data[off], data[off + 1]]);
+                    match kind {
                         NBD_INFO_NAME => {
                             let nbytes = name.as_bytes();
                             let mut body = Vec::with_capacity(2 + nbytes.len());
@@ -542,13 +555,11 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
                             send_option_reply(stream, option, NBD_REP_INFO, &body)?;
                         }
                         NBD_INFO_BLOCK_SIZE => {
-                            let max_block = max_io_size.unwrap_or(u32::MAX);
-                            let pref_block = preferred.min(max_block).max(512);
                             let mut body = [0u8; 14];
                             body[0..2].copy_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
-                            body[2..6].copy_from_slice(&512u32.to_be_bytes());
-                            body[6..10].copy_from_slice(&pref_block.to_be_bytes());
-                            body[10..14].copy_from_slice(&max_block.to_be_bytes());
+                            body[2..6].copy_from_slice(&info.min_block.to_be_bytes());
+                            body[6..10].copy_from_slice(&info.preferred_block.to_be_bytes());
+                            body[10..14].copy_from_slice(&info.max_block.to_be_bytes());
                             send_option_reply(stream, option, NBD_REP_INFO, &body)?;
                         }
                         // NBD_INFO_EXPORT is already sent above; NBD_INFO_DESCRIPTION and
@@ -567,7 +578,7 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
                         eflags,
                         structured_replies,
                         meta_context_base_allocation,
-                        max_io_size,
+                        max_io_size: (info.max_block != u32::MAX).then_some(info.max_block),
                     }));
                 }
             }
@@ -1199,6 +1210,71 @@ pub fn finish_request<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_and_go_negotiate_session_block_sizes() {
+        use crate::backend::local::{self, LocalBackend};
+        let root = std::env::temp_dir().join(format!("cubestor-nbd-geometry-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        local::create(&root, "disk", 65536, 0, 4096).unwrap();
+        let backend = LocalBackend::open(&root, false).unwrap();
+        check_block_sizes(&backend, 512);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn check_block_sizes(backend: &dyn Backend, minimum: u32) {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        for limit in [None, Some(65536), Some(minimum / 2)] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let flags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+            client.write_all(&flags.to_be_bytes()).unwrap();
+            for opt in [NBD_OPT_INFO, NBD_OPT_GO] {
+                client.write_all(&NBD_NEW_VERSION.to_be_bytes()).unwrap();
+                client.write_all(&opt.to_be_bytes()).unwrap();
+                client.write_all(&12u32.to_be_bytes()).unwrap();
+                client.write_all(&4u32.to_be_bytes()).unwrap();
+                client.write_all(b"disk").unwrap();
+                client.write_all(&1u16.to_be_bytes()).unwrap();
+                client.write_all(&NBD_INFO_BLOCK_SIZE.to_be_bytes()).unwrap();
+            }
+            client.shutdown(Shutdown::Write).unwrap();
+            let export = negotiate_newstyle_with_max_io(&mut server, backend, false, limit).unwrap();
+            drop(server);
+            let mut banner = [0; 18];
+            client.read_exact(&mut banner).unwrap();
+            let mut reply = |opt: u32, kind: u32| {
+                let mut header = [0; 20];
+                client.read_exact(&mut header).unwrap();
+                assert_eq!(header[..8], NBD_REP_MAGIC.to_be_bytes());
+                assert_eq!(header[8..12], opt.to_be_bytes());
+                assert_eq!(header[12..16], kind.to_be_bytes());
+                let len = u32::from_be_bytes(header[16..].try_into().unwrap());
+                let mut body = vec![0; len as usize];
+                client.read_exact(&mut body).unwrap();
+                body
+            };
+            if limit.is_some_and(|max| max < minimum) {
+                assert!(export.is_none());
+                reply(NBD_OPT_INFO, NBD_REP_ERR_INVALID);
+                reply(NBD_OPT_GO, NBD_REP_ERR_INVALID);
+                continue;
+            }
+            assert_eq!(export.unwrap().max_io_size, limit);
+            for opt in [NBD_OPT_INFO, NBD_OPT_GO] {
+                let info = reply(opt, NBD_REP_INFO);
+                assert_eq!(info[..2], NBD_INFO_EXPORT.to_be_bytes());
+                assert_eq!(info[2..10], 65536u64.to_be_bytes());
+                let sizes = reply(opt, NBD_REP_INFO);
+                assert_eq!(sizes[..2], NBD_INFO_BLOCK_SIZE.to_be_bytes());
+                assert_eq!(sizes[2..6], minimum.to_be_bytes());
+                assert_eq!(sizes[6..10], 4096u32.to_be_bytes());
+                assert_eq!(sizes[10..], limit.unwrap_or(u32::MAX).to_be_bytes());
+                assert!(reply(opt, NBD_REP_ACK).is_empty());
+            }
+        }
+    }
 
     #[test]
     fn stale_fd_errors_map_to_eio() {

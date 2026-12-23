@@ -680,25 +680,14 @@ pub(super) fn compute_params(
     can_fua: bool,
     can_zero: bool,
 ) -> std::result::Result<UblkParams, String> {
-    if virtual_size < 512 || !virtual_size.is_multiple_of(512) {
-        return Err(format!(
-            "volume size {virtual_size} must be a positive multiple of 512 bytes"
-        ));
-    }
-    let logical_bs = min_block.max(512);
+    let logical_bs = min_block;
     let max_logical_bs = (page_size() as u32).max(4096);
-    if !logical_bs.is_power_of_two() || logical_bs > max_logical_bs {
-        return Err(format!("invalid logical block size {logical_bs}"));
-    }
+    crate::frontend::validate_geometry(virtual_size, logical_bs, max_io_bytes.min(max_logical_bs))?;
     if preferred_block != 0 && !preferred_block.is_power_of_two() {
         return Err(format!("invalid physical block size {preferred_block}"));
     }
-    let effective_max_io = max_io_bytes.max(logical_bs);
-    let max_pow2_io = 1u32 << (31 - effective_max_io.leading_zeros());
-    let physical_bs = preferred_block
-        .max(logical_bs)
-        .min(max_pow2_io)
-        .max(logical_bs);
+    let max_pow2_io = 1u32 << max_io_bytes.ilog2();
+    let physical_bs = preferred_block.clamp(logical_bs, max_pow2_io);
     let mut attrs = 0u32;
     if readonly {
         attrs |= UBLK_ATTR_READ_ONLY;
@@ -709,7 +698,8 @@ pub(super) fn compute_params(
     if can_fua && !readonly {
         attrs |= UBLK_ATTR_FUA;
     }
-    let max_sectors = (effective_max_io / 512).max(logical_bs / 512);
+    // Linux ublk sector counts and offsets use 512-byte units, even for 4Kn.
+    let max_sectors = max_io_bytes / 512;
     let mut types = UBLK_PARAM_TYPE_BASIC;
     let mut discard = UblkParamDiscard::default();
     if can_zero && !readonly {
@@ -815,11 +805,7 @@ fn attach_device(
         .min(shared.pool.worker_count())
         .clamp(1, u16::MAX as usize) as u16;
     let nr_hw_queues = requested_queues.clamp(1, max_queues);
-    let max_io_bytes = info
-        .max_block
-        .min(shared.max_io_bytes_cap)
-        .max(info.min_block.max(4096))
-        & !4095;
+    let max_io_bytes = info.max_block.min(shared.max_io_bytes_cap) & !4095;
     let mut params = compute_params(
         info.virtual_size,
         info.min_block,
@@ -1287,6 +1273,11 @@ fn recover_one(
     };
 
     let info = session.info();
+    crate::frontend::validate_geometry(
+        info.virtual_size,
+        info.min_block,
+        info.max_block.min(dev_info.max_io_buf_bytes),
+    )?;
 
     // Linux 6.6 `ublk_quiesce_dev` transitions `state = QUIESCED` before
     // `ublk_ch_release` finishes clearing `UB_STATE_OPEN` from async `io_uring`

@@ -45,7 +45,6 @@ const INVALID_LOG: u16 = 0x109 | DNR;
 const FEATURE_FIXED: u16 = 0x10D | DNR;
 const READ_ONLY: u16 = 0x182 | DNR;
 const NS_NO_CAP: u16 = 0x115 | DNR;
-const LBA: u64 = 512;
 
 pub struct Pending {
     pub cid: u16,
@@ -621,8 +620,8 @@ pub fn run_job(controller: &Controller, job: IoJob) -> Step {
 fn xfer(controller: &Controller, sqe: &[u8; 64]) -> Result<(u64, u32), u16> {
     let slba = u64::from(u32_at(sqe, 40)) | (u64::from(u32_at(sqe, 44)) << 32);
     let nlb = (u32_at(sqe, 48) & 0xffff) + 1;
-    let len = nlb << 9;
-    if len == 0 || len > controller.max_transfer as u32 {
+    let len = nlb.checked_mul(controller.block_size).ok_or(INVALID_FIELD)?;
+    if len == 0 || len as usize > controller.max_transfer {
         return Err(INVALID_FIELD);
     }
     if slba
@@ -631,7 +630,7 @@ fn xfer(controller: &Controller, sqe: &[u8; 64]) -> Result<(u64, u32), u16> {
     {
         return Err(LBA_RANGE);
     }
-    let Some(offset) = slba.checked_mul(LBA) else {
+    let Some(offset) = slba.checked_mul(u64::from(controller.block_size)) else {
         return Err(LBA_RANGE);
     };
     Ok((offset, len))
@@ -681,9 +680,9 @@ fn id_namespace(controller: &Controller) -> Vec<u8> {
     if !controller.writable {
         id[99] = 1;
     }
-    let bytes = controller.blocks.saturating_mul(LBA);
+    let bytes = controller.blocks * u64::from(controller.block_size);
     id[48..56].copy_from_slice(&bytes.to_le_bytes());
-    id[130] = 9;
+    id[130] = controller.block_size.trailing_zeros() as u8;
     id
 }
 

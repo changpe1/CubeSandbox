@@ -19,6 +19,7 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -45,6 +46,24 @@ fn tcp_discovery_and_read_write() {
     let size = 8 * 1024 * 1024;
     local::create(&root, "disk", size, 0, 4096).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
+    exercise_namespace(Arc::new(backend), size, 512);
+
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let session = backend.open("disk", true).unwrap();
+    let mut check = vec![0u8; 4096];
+    session.pread(&mut check, 0, IoFlags::default()).unwrap();
+    assert_eq!(check, inline_payload());
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn inline_payload() -> Vec<u8> {
+    let mut data = vec![0xA5; 4096];
+    data[0] = 0x11;
+    data[4095] = 0x22;
+    data
+}
+
+fn exercise_namespace(backend: Arc<dyn Backend>, size: u64, block: u32) {
     let server = NvmeServer::start(
         NvmeConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -54,7 +73,7 @@ fn tcp_discovery_and_read_write() {
             io_queues: 2,
             max_io_size: None,
         },
-        std::sync::Arc::new(backend),
+        backend,
     )
     .unwrap();
     let addr = server.bound_addr();
@@ -84,11 +103,15 @@ fn tcp_discovery_and_read_write() {
     assert_eq!(u32::from_le_bytes(id_ctrl[516..520].try_into().unwrap()), 1);
     assert_eq!(c_str(&id_ctrl[768..1024]), nqn);
     let id_ns = identify(&admin, 6, 0, 1);
+    let blocks = size / u64::from(block);
+    for field in id_ns[..24].chunks_exact(8) {
+        assert_eq!(u64::from_le_bytes(field.try_into().unwrap()), blocks);
+    }
     assert_eq!(
-        u64::from_le_bytes(id_ns[0..8].try_into().unwrap()),
-        size / 512
+        u128::from_le_bytes(id_ns[48..64].try_into().unwrap()),
+        u128::from(size)
     );
-    assert_eq!(id_ns[130], 9);
+    assert_eq!(id_ns[130], block.trailing_zeros() as u8);
 
     let queues = set_feature(&admin, 7, 0x07, 1);
     assert_eq!(queues & 0xffff, 1);
@@ -97,32 +120,31 @@ fn tcp_discovery_and_read_write() {
     arm(&io);
     connect_queue(&io, &nqn, 1, cntlid, 8);
 
-    let mut inline_data = vec![0xA5u8; 4096];
-    inline_data[0] = 0x11;
-    inline_data[4095] = 0x22;
-    write_inline(&io, 9, 0, &inline_data);
-
+    let inline_data = inline_payload();
+    let write = rw(&io, 9, 0x01, 0, 4096 / block, &inline_data);
+    assert_eq!(write.status, 0);
+    let slba = 8192 / u64::from(block);
     let mut r2t_data = vec![0x5Au8; 32 * 1024];
     r2t_data[0] = 0x33;
     let last = r2t_data.len() - 1;
     r2t_data[last] = 0x44;
-    write_r2t(&io, 10, 8192 / 512, &r2t_data);
+    write_r2t(&io, 10, slba, &r2t_data, block);
 
-    let got = read_lba(&io, 11, 0, 4096);
-    assert_eq!(got, inline_data);
-    let got = read_lba(&io, 12, 8192 / 512, r2t_data.len());
-    assert_eq!(got, r2t_data);
-    command(&io, 13, 0, 1, &[], 0, 0);
-    drop(io);
-    drop(admin);
+    assert_eq!(read_lba(&io, 11, 0, 4096, block), inline_data);
+    assert_eq!(read_lba(&io, 12, slba, r2t_data.len(), block), r2t_data);
+    let zero = rw(&io, 13, 0x08, slba + 1, 1, &[]);
+    assert_eq!(zero.status, 0);
+    r2t_data[block as usize..2 * block as usize].fill(0);
+    assert_eq!(read_lba(&io, 14, slba, r2t_data.len(), block), r2t_data);
 
-    drop(server);
-    let backend = LocalBackend::open(&root, false).unwrap();
-    let session = backend.open("disk", true).unwrap();
-    let mut check = vec![0u8; 4096];
-    session.pread(&mut check, 0, IoFlags::default()).unwrap();
-    assert_eq!(check, inline_data);
-    let _ = fs::remove_dir_all(&root);
+    let one = vec![0; block as usize];
+    assert_eq!(rw(&io, 15, 0x02, blocks - 1, 1, &one).status, 0);
+    assert_eq!(rw(&io, 16, 0x02, blocks, 1, &one).status, 0x4080);
+    assert_eq!(rw(&io, 17, 0x08, u64::MAX, 1, &[]).status, 0x4080);
+    assert_eq!(rw(&io, 18, 0x02, 0, 2, &one).status, 0x400f);
+    let too_many = wire::MAX_TRANSFER as u32 / block + 1;
+    assert_eq!(rw(&io, 19, 0x08, 0, too_many, &[]).status, 0x4002);
+    command(&io, 20, 0, 1, &[], 0, 0);
 }
 
 #[test]
@@ -399,7 +421,7 @@ fn max_io_size_updates_mdts_icresp_and_allows_large_transfers() {
     let io = TcpStream::connect(addr).unwrap();
     arm(&io);
     let _ = connect_queue(&io, &nqn, 1, cntlid, 4);
-    let over = rw(&io, 5, 0x02, 0, &vec![0u8; 128 * 1024], false);
+    let over = rw(&io, 5, 0x02, 0, 128 * 1024 / 512, &vec![0u8; 128 * 1024]);
     assert_ne!(
         over.status, 0,
         "128 KiB read must fail when max_io_size=64 KiB"
@@ -556,13 +578,8 @@ fn set_feature(stream: &TcpStream, cid: u16, fid: u8, value: u32) -> u32 {
     reply.dw0
 }
 
-fn write_inline(stream: &TcpStream, cid: u16, slba: u64, data: &[u8]) {
-    let reply = rw(stream, cid, 0x01, slba, data, true);
-    assert_eq!(reply.status, 0, "inline write {:#x}", reply.status);
-}
-
-fn write_r2t(stream: &TcpStream, cid: u16, slba: u64, data: &[u8]) {
-    let nlb = (data.len() as u32 / 512) - 1;
+fn write_r2t(stream: &TcpStream, cid: u16, slba: u64, data: &[u8], block: u32) {
+    let nlb = (data.len() as u32 / block) - 1;
     let mut sqe = [0u8; 64];
     sqe[0] = 0x01;
     sqe[1] = 0x40;
@@ -592,15 +609,16 @@ fn write_r2t(stream: &TcpStream, cid: u16, slba: u64, data: &[u8]) {
     assert_eq!(reply.status, 0, "r2t write {:#x}", reply.status);
 }
 
-fn read_lba(stream: &TcpStream, cid: u16, slba: u64, len: usize) -> Vec<u8> {
-    let reply = rw(stream, cid, 0x02, slba, &vec![0u8; len], false);
+fn read_lba(stream: &TcpStream, cid: u16, slba: u64, len: usize, block: u32) -> Vec<u8> {
+    let reply = rw(stream, cid, 0x02, slba, len as u32 / block, &vec![0u8; len]);
     assert_eq!(reply.status, 0, "read {:#x}", reply.status);
     assert_eq!(reply.data.len(), len);
     reply.data
 }
 
-fn rw(stream: &TcpStream, cid: u16, opcode: u8, slba: u64, data: &[u8], inline: bool) -> Reply {
-    let nlb = (data.len() as u32 / 512) - 1;
+fn rw(stream: &TcpStream, cid: u16, opcode: u8, slba: u64, blocks: u32, data: &[u8]) -> Reply {
+    let nlb = blocks - 1;
+    let inline = opcode == 0x01;
     let mut sqe = [0u8; 64];
     sqe[0] = opcode;
     sqe[1] = 0x40;
