@@ -12,6 +12,7 @@
 #include "spdk/util.h"
 
 #include "s3lvol/s3_cache.h"
+#include "s3lvol/s3_local_qos.h"
 
 #define S3_CACHE_NO_SLOT        UINT32_MAX
 #define S3_CACHE_OBJECT_HASH_MAX (1U << 20)
@@ -148,12 +149,20 @@ struct cache_read {
 	uint32_t                 bytes;
 	bool                     object_read;
 	bool                     alias_read;
+
+	struct spdk_io_channel  *channel;
+	struct spdk_thread      *thread;
+	uint64_t                 device_offset;
+	uint32_t                 read_len;
+	int                      issue_rc;
+	bool                     queued;
 };
 
 struct s3_cache {
 	struct spdk_bdev_desc   *desc;
 	struct spdk_io_channel  *ch;
 	struct spdk_thread      *owner_thread;
+	struct s3_local_qos     *qos;
 	pthread_mutex_t          lock;
 
 	uint64_t                 region_offset;
@@ -736,6 +745,7 @@ s3_cache_create(const struct s3_cache_opts *opts, struct s3_cache **out)
 
 	cache->desc          = opts->desc;
 	cache->ch            = opts->ch;
+	cache->qos           = opts->qos;
 	cache->owner_thread  = spdk_get_thread();
 	assert(cache->owner_thread != NULL);
 	cache->region_offset = opts->region_offset;
@@ -972,8 +982,85 @@ cache_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	}
 	pthread_mutex_unlock(&cache->lock);
 
+	s3_local_qos_cache_read_complete(cache->qos);
 	rd->cb_fn(rd->cb_arg, status);
 	free(rd);
+}
+
+static void
+cache_read_submit_failed(struct cache_read *rd, bool invoke_cb)
+{
+	struct s3_cache *cache = rd->cache;
+	struct cache_slot *slot = rd->slot;
+
+	pthread_mutex_lock(&cache->lock);
+	assert(slot->pins > 0);
+	slot->pins--;
+	slot_lru_touch(cache, slot);
+	cache->reads_in_flight--;
+	if (rd->object_read) {
+		cache->stats.object_misses++;
+	} else {
+		assert(cache->stats.hits > 0);
+		assert(cache->stats.disk_hits > 0);
+		cache->stats.hits--;
+		cache->stats.disk_hits--;
+		cache->stats.bytes_served -= rd->bytes;
+		cache->stats.misses++;
+		if (rd->alias_read) {
+			cache->stats.object_misses++;
+			cache->stats.object_alias_misses++;
+		}
+	}
+	pthread_mutex_unlock(&cache->lock);
+
+	s3_local_qos_cache_read_complete(cache->qos);
+	if (invoke_cb) {
+		rd->cb_fn(rd->cb_arg, -EIO);
+	}
+	free(rd);
+}
+
+static void
+cache_issue_disk_read(void *arg)
+{
+	struct cache_read *rd = arg;
+	struct s3_cache *cache = rd->cache;
+	int rc;
+
+	rc = spdk_bdev_read(cache->desc, rd->channel, rd->buf,
+			    rd->device_offset, rd->read_len,
+			    cache_read_done, rd);
+	rd->issue_rc = rc;
+	if (rc != 0) {
+		cache_read_submit_failed(rd, rd->queued);
+	}
+}
+
+static int
+cache_submit_disk_read(struct cache_read *rd)
+{
+	struct s3_cache *cache = rd->cache;
+	int rc;
+
+	rd->thread = spdk_get_thread();
+	rd->issue_rc = 0;
+	rd->queued = false;
+
+	if (!cache->qos || s3_local_qos_cache_read_try_begin(cache->qos)) {
+		rc = spdk_bdev_read(cache->desc, rd->channel, rd->buf,
+				    rd->device_offset, rd->read_len,
+				    cache_read_done, rd);
+		if (rc != 0) {
+			cache_read_submit_failed(rd, false);
+		}
+		return rc;
+	}
+
+	rd->queued = true;
+	s3_local_qos_cache_read_queue(cache->qos, rd->thread,
+				      cache_issue_disk_read, rd);
+	return 0;
 }
 
 int
@@ -990,7 +1077,6 @@ s3_cache_read_on_channel(struct s3_cache *cache, struct spdk_io_channel *channel
 	uint32_t readable, read_len;
 	uint32_t first_block, n_blocks;
 	uint64_t device_offset;
-	bool used_alias;
 	int rc;
 
 	if (!cache || !uuid || !buf || !cb_fn || length == 0) {
@@ -1178,8 +1264,6 @@ s3_cache_read_on_channel(struct s3_cache *cache, struct spdk_io_channel *channel
 	rd->bytes     = readable;
 	rd->object_read = alias != NULL;
 	rd->alias_read = alias != NULL;
-	used_alias = alias != NULL;
-
 	slot->pins++;
 	/* Off the LRU while pinned, so eviction never has to look at pins. */
 	slot_lru_remove(cache, slot);
@@ -1194,30 +1278,13 @@ s3_cache_read_on_channel(struct s3_cache *cache, struct spdk_io_channel *channel
 	device_offset = slot_offset(cache, slot) + offset_in_chunk;
 	pthread_mutex_unlock(&cache->lock);
 
-	rc = spdk_bdev_read(cache->desc, channel, buf,
-			    device_offset,
-			    read_len, cache_read_done, rd);
+	rd->channel = channel;
+	rd->device_offset = device_offset;
+	rd->read_len = read_len;
+	rc = cache_submit_disk_read(rd);
 	if (rc != 0) {
-		pthread_mutex_lock(&cache->lock);
-		assert(slot->pins > 0);
-		slot->pins--;
-		slot_lru_touch(cache, slot);
-		cache->reads_in_flight--;
 		/* Almost always -ENOMEM from the bdev_io pool. Reported as a miss
 		 * so the caller goes to S3 instead of failing the user's read. */
-		assert(cache->stats.hits > 0);
-		assert(cache->stats.disk_hits > 0);
-		assert(cache->stats.bytes_served >= readable);
-		cache->stats.hits--;
-		cache->stats.disk_hits--;
-		cache->stats.bytes_served -= readable;
-		cache->stats.misses++;
-		if (used_alias) {
-			cache->stats.object_misses++;
-			cache->stats.object_alias_misses++;
-		}
-		pthread_mutex_unlock(&cache->lock);
-		free(rd);
 		return -ENOENT;
 	}
 
@@ -1330,18 +1397,11 @@ s3_cache_object_read_on_channel(struct s3_cache *cache,
 	device_offset = slot_offset(cache, slot) + offset_in_object;
 	pthread_mutex_unlock(&cache->lock);
 
-	rc = spdk_bdev_read(cache->desc, channel, buf, device_offset, read_len,
-			    cache_read_done, rd);
+	rd->channel = channel;
+	rd->device_offset = device_offset;
+	rd->read_len = read_len;
+	rc = cache_submit_disk_read(rd);
 	if (rc != 0) {
-		pthread_mutex_lock(&cache->lock);
-		assert(slot->pins > 0);
-		slot->pins--;
-		slot_lru_touch(cache, slot);
-		assert(cache->reads_in_flight > 0);
-		cache->reads_in_flight--;
-		cache->stats.object_misses++;
-		pthread_mutex_unlock(&cache->lock);
-		free(rd);
 		return -ENOENT;
 	}
 	return 0;
@@ -1362,6 +1422,7 @@ cache_fill_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	struct cache_slot *slot = fill->slot;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_cache_write_complete(cache->qos);
 
 	pthread_mutex_lock(&cache->lock);
 	assert(slot->fills > 0);
@@ -1457,7 +1518,7 @@ cache_disk_fill_abort(struct cache_fill *fill)
 }
 
 static void
-cache_submit_disk_fill(void *arg)
+cache_issue_disk_fill(void *arg)
 {
 	struct cache_fill *fill = arg;
 	struct s3_cache *cache = fill->cache;
@@ -1468,8 +1529,24 @@ cache_submit_disk_fill(void *arg)
 			     fill->device_offset, fill->write_len,
 			     cache_fill_done, fill);
 	if (rc != 0) {
+		s3_local_qos_cache_write_complete(cache->qos);
 		cache_disk_fill_abort(fill);
 	}
+}
+
+static void
+cache_submit_disk_fill(void *arg)
+{
+	struct cache_fill *fill = arg;
+	struct s3_cache *cache = fill->cache;
+
+	assert(cache->owner_thread == spdk_get_thread());
+	if (!cache->qos || s3_local_qos_cache_write_try_begin(cache->qos)) {
+		cache_issue_disk_fill(fill);
+		return;
+	}
+	s3_local_qos_cache_write_queue(cache->qos, cache->owner_thread,
+				       cache_issue_disk_fill, fill);
 }
 
 void

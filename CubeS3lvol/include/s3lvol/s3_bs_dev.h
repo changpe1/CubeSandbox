@@ -122,6 +122,12 @@ int s3_bs_dev_attach_cache(struct spdk_bs_dev *bs_dev);
  * Blobstore destroys all of those parents before it tears down bs_dev. */
 struct s3_cache *s3_bs_dev_get_cache(struct spdk_bs_dev *bs_dev);
 
+struct s3_local_qos;
+
+/* Shared-disk scheduler for this bs_dev, or NULL when the cache lives on a
+ * different bdev from the WAL. */
+struct s3_local_qos *s3_bs_dev_get_qos(struct spdk_bs_dev *bs_dev);
+
 /**
  * Register a callback for "this bs_dev is completely gone".
  *

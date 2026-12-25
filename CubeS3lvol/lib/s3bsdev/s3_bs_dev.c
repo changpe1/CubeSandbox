@@ -60,6 +60,8 @@
 
 #include "s3lvol/s3_bs_dev.h"
 #include "s3lvol/s3_cache.h"
+#include "s3lvol/s3_local_dev.h"
+#include "s3lvol/s3_local_qos.h"
 #include "s3lvol/s3_checkpoint.h"
 #include "s3lvol/s3_chunk_map.h"
 #include "s3lvol/s3_client.h"
@@ -642,6 +644,9 @@ s3_bs_io_complete(struct s3_bs_io *bs_io)
 	/* inflight is owner-thread state, so drop it before any bounce. */
 	assert(ctx->inflight > 0);
 	ctx->inflight--;
+	if (bs_io->is_write) {
+		s3_local_qos_fg_write_end(s3_local_dev_get_qos(ctx->local_dev));
+	}
 
 	if (bs_io->submit_thread == spdk_get_thread() && ctx->submit_depth == 0) {
 		s3_bs_io_deliver(bs_io);
@@ -783,7 +788,6 @@ s3_dest_fill_finish(void *arg)
 	struct s3_dest_fill_waiter *waiter;
 	struct s3_dest_fill_waiter *direct_waiter;
 	bool exact_fallback = false;
-	bool need_cache = false;
 
 	TAILQ_INIT(&waiters);
 	pthread_mutex_lock(&ctx->read_fill_lock);
@@ -800,12 +804,6 @@ s3_dest_fill_finish(void *arg)
 	 * fill's immutable source, all copies must finish before it completes. */
 	if (direct_waiter) {
 		TAILQ_INSERT_TAIL(&waiters, direct_waiter, link);
-	}
-	TAILQ_FOREACH(waiter, &waiters, link) {
-		if (!s3_dest_fill_waiter_covers_object(waiter, fill->valid_bytes)) {
-			need_cache = true;
-			break;
-		}
 	}
 	pthread_mutex_unlock(&ctx->read_fill_lock);
 
@@ -833,8 +831,9 @@ s3_dest_fill_finish(void *arg)
 		/* A lent user buffer is still owned here. Populate before that
 		 * waiter completes. An owned bounce stays valid after waiters
 		 * finish, so that memcpy stays off their completion. Whole-object
-		 * waiters already hold the bytes: skip the cache write. */
-		if (need_cache && !fill->buf_owned) {
+		 * waiters already hold the bytes, but a later partial read of
+		 * the same chunk still needs the cache. */
+		if (ctx->cache && !fill->buf_owned) {
 			s3_cache_populate(ctx->cache, fill->chunk_index,
 					  &fill->uuid, 0, fill->buf,
 					  fill->valid_bytes, fill->valid_bytes);
@@ -914,7 +913,7 @@ s3_dest_fill_finish(void *arg)
 	}
 
 	if (fill->buf_owned) {
-		if (need_cache && fill->status == 0 &&
+		if (ctx->cache && fill->status == 0 &&
 		    !__atomic_load_n(&ctx->destroying, __ATOMIC_ACQUIRE)) {
 			s3_cache_populate(ctx->cache, fill->chunk_index,
 					  &fill->uuid, 0, fill->buf,
@@ -1768,6 +1767,10 @@ s3_bs_dev_rw(struct spdk_bs_dev *dev, struct spdk_io_channel *channel,
 	bs_io->lba_count     = lba_count;
 	bs_io->submit_thread = spdk_get_thread();
 
+	if (is_write) {
+		s3_local_qos_fg_write_begin(s3_local_dev_get_qos(ctx->local_dev));
+	}
+
 	if (!is_write &&
 	    ctx->owner_thread != bs_io->submit_thread &&
 	    s3_bs_try_submit_cache(bs_io, channel)) {
@@ -1915,6 +1918,8 @@ s3_unmap_put(struct s3_unmap_ctx *uctx)
 	if (--uctx->refcnt > 0) {
 		return;
 	}
+
+	s3_local_qos_fg_write_end(s3_local_dev_get_qos(uctx->ctx->local_dev));
 
 	if (uctx->submit_thread == spdk_get_thread() && uctx->ctx->submit_depth == 0) {
 		s3_unmap_deliver(uctx);
@@ -2157,6 +2162,8 @@ s3_unmap_common(struct spdk_bs_dev *dev, struct spdk_io_channel *channel,
 		cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, -EINVAL);
 		return;
 	}
+
+	s3_local_qos_fg_write_begin(s3_local_dev_get_qos(ctx->local_dev));
 
 	if (ctx->owner_thread == uctx->submit_thread) {
 		s3_unmap_submit(uctx);
@@ -3715,6 +3722,8 @@ s3_bs_dev_attach_cache(struct spdk_bs_dev *bs_dev)
 	opts.block_size    = S3LVOL_BLOCK_SIZE;
 	opts.hot_bufs      = ctx->cache_hot_bufs;
 	opts.num_chunks    = s3_chunk_map_get_num_chunks(ctx->chunk_map);
+	opts.qos           = s3_local_dev_cache_shares_wal(ctx->local_dev) ?
+			     s3_local_dev_get_qos(ctx->local_dev) : NULL;
 
 	if (!opts.desc || !opts.ch) {
 		SPDK_ERRLOG("The local device has a cache region but no descriptor "
@@ -3742,6 +3751,18 @@ s3_bs_dev_get_cache(struct spdk_bs_dev *bs_dev)
 	struct s3_ctx *ctx = (struct s3_ctx *)bs_dev;
 
 	return ctx ? __atomic_load_n(&ctx->cache, __ATOMIC_ACQUIRE) : NULL;
+}
+
+struct s3_local_qos *
+s3_bs_dev_get_qos(struct spdk_bs_dev *bs_dev)
+{
+	struct s3_ctx *ctx = (struct s3_ctx *)bs_dev;
+
+	if (!ctx || !ctx->local_dev ||
+	    !s3_local_dev_cache_shares_wal(ctx->local_dev)) {
+		return NULL;
+	}
+	return s3_local_dev_get_qos(ctx->local_dev);
 }
 
 void

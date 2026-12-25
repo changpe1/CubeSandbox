@@ -15,6 +15,7 @@
 #include "spdk/thread.h"
 
 #include "s3lvol/s3_local_dev.h"
+#include "s3lvol/s3_local_qos.h"
 
 struct s3_local_dev {
 	/* WAL bdev: super + journal + WAL ring. In a single-bdev layout the
@@ -43,6 +44,8 @@ struct s3_local_dev {
 	 * This replaced a freshly zeroed buffer holding only the super block,
 	 * which would have erased the incarnation record on every checkpoint. */
 	uint8_t                  block0[S3_SUPER_SIZE];
+
+	struct s3_local_qos     *qos;
 };
 
 /* ==========================================================================
@@ -164,6 +167,7 @@ s3_local_dev_free(struct s3_local_dev *dev)
 	if (dev->wal_desc) {
 		spdk_bdev_close(dev->wal_desc);
 	}
+	s3_local_qos_destroy(dev->qos);
 	free(dev);
 }
 
@@ -210,6 +214,11 @@ s3_local_dev_open_bdevs(struct s3_local_dev *dev, const char *wal_name,
 			return -ENOMEM;
 		}
 		dev->dual_bdev = true;
+	}
+
+	rc = s3_local_qos_create(&dev->qos);
+	if (rc != 0) {
+		return rc;
 	}
 
 	return 0;
@@ -272,6 +281,7 @@ format_super_written(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	struct s3_local_dev *dev = ctx->dev;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(dev->qos);
 
 	if (!success) {
 		SPDK_ERRLOG("Failed to write super block\n");
@@ -537,10 +547,12 @@ s3_local_dev_format(const struct s3_local_dev_format_opts *opts,
 	}
 	memcpy(ctx->buf, dev->block0, S3_SUPER_SIZE);
 
+	s3_local_qos_meta_begin(dev->qos);
 	rc = spdk_bdev_write(dev->wal_desc, dev->wal_ch, ctx->buf,
 			     dev->regions[S3_REGION_SUPER].offset, S3_SUPER_SIZE,
 			     format_super_written, ctx);
 	if (rc != 0) {
+		s3_local_qos_meta_end(dev->qos);
 		SPDK_ERRLOG("Failed to submit super block write: %d\n", rc);
 		format_ctx_finish(ctx, rc);
 	}
@@ -589,6 +601,7 @@ open_super_read(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	uint32_t crc;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(dev->qos);
 
 	if (!success) {
 		SPDK_ERRLOG("Failed to read super block from '%s'\n", ctx->wal_name);
@@ -717,9 +730,11 @@ s3_local_dev_open(const char *wal_bdev_name, const char *cache_bdev_name,
 		return;
 	}
 
+	s3_local_qos_meta_begin(dev->qos);
 	rc = spdk_bdev_read(dev->wal_desc, dev->wal_ch, ctx->buf, 0,
 			    S3_SUPER_SIZE, open_super_read, ctx);
 	if (rc != 0) {
+		s3_local_qos_meta_end(dev->qos);
 		SPDK_ERRLOG("Failed to submit super block read: %d\n", rc);
 		open_ctx_finish(ctx, rc);
 	}
@@ -756,6 +771,18 @@ s3_local_dev_get_desc(struct s3_local_dev *dev, enum s3_region_id id)
 	return dev->wal_desc;
 }
 
+struct s3_local_qos *
+s3_local_dev_get_qos(struct s3_local_dev *dev)
+{
+	return dev ? dev->qos : NULL;
+}
+
+bool
+s3_local_dev_cache_shares_wal(struct s3_local_dev *dev)
+{
+	return dev && !dev->dual_bdev;
+}
+
 struct spdk_io_channel *
 s3_local_dev_get_channel(struct s3_local_dev *dev, enum s3_region_id id)
 {
@@ -788,6 +815,7 @@ s3_local_dev_get_super(struct s3_local_dev *dev)
  * ========================================================================== */
 
 struct super_write_ctx {
+	struct s3_local_dev *dev;
 	void            *buf;
 	const char      *what;      /* string literal, for the error message */
 	s3_local_dev_cb  cb_fn;
@@ -803,6 +831,7 @@ super_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	const char *what = ctx->what;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(ctx->dev->qos);
 
 	spdk_dma_free(ctx->buf);
 	free(ctx);
@@ -836,6 +865,7 @@ super_write(struct s3_local_dev *dev, const char *what,
 		}
 		return;
 	}
+	ctx->dev    = dev;
 	ctx->what   = what;
 	ctx->cb_fn  = cb_fn;
 	ctx->cb_arg = cb_arg;
@@ -850,10 +880,12 @@ super_write(struct s3_local_dev *dev, const char *what,
 	}
 	memcpy(ctx->buf, dev->block0, S3_SUPER_SIZE);
 
+	s3_local_qos_meta_begin(dev->qos);
 	rc = spdk_bdev_write(dev->wal_desc, dev->wal_ch, ctx->buf,
 			     dev->regions[S3_REGION_SUPER].offset, S3_SUPER_SIZE,
 			     super_write_done, ctx);
 	if (rc != 0) {
+		s3_local_qos_meta_end(dev->qos);
 		SPDK_ERRLOG("Failed to submit the %s super block write: %d\n",
 			    what, rc);
 		spdk_dma_free(ctx->buf);

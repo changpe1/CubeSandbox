@@ -241,6 +241,7 @@ SPDK_STATIC_ASSERT(S3_GEN_OFFSET + sizeof(struct s3_lvs_generation) <=
 		   "the incarnation record must fit in the super block's block");
 
 struct s3_local_dev;
+struct s3_local_qos;
 
 typedef void (*s3_local_dev_cb)(void *cb_arg, int status);
 
@@ -341,6 +342,12 @@ struct spdk_bdev_desc *s3_local_dev_get_desc(struct s3_local_dev *dev,
 					     enum s3_region_id id);
 struct spdk_io_channel *s3_local_dev_get_channel(struct s3_local_dev *dev,
 						 enum s3_region_id id);
+
+struct s3_local_qos *s3_local_dev_get_qos(struct s3_local_dev *dev);
+
+/* True when WAL and cache share one bdev. QoS only gates the cache in that
+ * layout; a separate cache bdev does not contend with WAL commits. */
+bool s3_local_dev_cache_shares_wal(struct s3_local_dev *dev);
 
 const struct s3_super_block *s3_local_dev_get_super(struct s3_local_dev *dev);
 

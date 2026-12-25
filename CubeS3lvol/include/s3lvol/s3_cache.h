@@ -118,14 +118,16 @@
 #include "spdk/bdev.h"
 #include "spdk/uuid.h"
 
+struct s3_local_qos;
+
 /* Concurrent populates.
  *
  * Populate copies into a staging buffer of its own rather than borrowing the
  * caller's (see s3_cache_populate), so this bounds both that memory cost and
- * how much local-device queue depth cache fills may consume. Write payloads
- * live in the WAL and overlay and no longer compete for this device; keep
- * half the staging pool outside the opportunistic object-fill lane so native
- * cache population can still make progress. */
+ * how much local-device queue depth cache fills may consume. WAL, journal
+ * and this cache share the local device, so fills wait behind WAL/journal
+ * and cache reads. Keep half the staging pool outside the opportunistic
+ * object-fill lane so native cache population can still make progress. */
 #define S3_CACHE_STAGING_BUFS   64
 /* Export-parent population is opportunistic and must not consume the staging
  * pool needed by native lvstore reads and flushes. */
@@ -174,6 +176,10 @@ struct s3_cache_opts {
 	/* Size of the chunk index space, i.e. the same num_chunks the chunk map
 	 * was created with. Used for a dense chunk_index -> slot array. */
 	uint64_t                 num_chunks;
+
+	/* Shared-disk scheduler. NULL leaves cache I/O ungated, which is what
+	 * the standalone cache test wants. */
+	struct s3_local_qos     *qos;
 };
 
 struct s3_cache_stats {

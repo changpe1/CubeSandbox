@@ -116,6 +116,25 @@ struct async_ctx {
 	int  status;
 };
 
+#define PIPE_WRITES 16
+#define PIPE_PAYLOAD (32 * 1024)
+
+struct pipe_ctx {
+	uint32_t done;
+	uint32_t failed;
+};
+
+static void
+pipe_cb(void *cb_arg, int rc)
+{
+	struct pipe_ctx *ctx = cb_arg;
+
+	if (rc != 0) {
+		ctx->failed++;
+	}
+	ctx->done++;
+}
+
 static void
 async_int_cb(void *cb_arg, int rc)
 {
@@ -949,6 +968,69 @@ main(int argc, char **argv)
 			check("replay after append", rc, 0);
 			check_true("the new write came back", st.writes >= 1,
 				   NULL);
+		}
+	}
+
+	printf("\n[7] two WAL batch writes can be in flight together\n");
+	if (wal) {
+		uint8_t *payloads[PIPE_WRITES] = {0};
+		struct pipe_ctx pctx = {0};
+		struct s3_wal_stats before = {0}, after = {0};
+		struct replay_state st = {0};
+		uint32_t i;
+		time_t deadline;
+		bool submitted = true;
+
+		s3_wal_get_stats(wal, &before);
+		for (i = 0; i < PIPE_WRITES; i++) {
+			payloads[i] = malloc(PIPE_PAYLOAD);
+			if (!payloads[i]) {
+				submitted = false;
+				break;
+			}
+			fill_payload(payloads[i], 128 + i, PIPE_PAYLOAD);
+			s3_wal_append_write(wal, 128 + i, PIPE_PAYLOAD / 4096,
+					    payloads[i], 0, NULL, pipe_cb, &pctx);
+		}
+		deadline = time(NULL) + POLL_TIMEOUT_SEC;
+		while (submitted && pctx.done < PIPE_WRITES &&
+		       time(NULL) < deadline) {
+			spdk_thread_poll(g_thread, 0, 0);
+		}
+		check_true("pipeline submits allocated", submitted, NULL);
+		check("pipeline writes completed", (int)pctx.done, PIPE_WRITES);
+		check("pipeline writes succeeded", (int)pctx.failed, 0);
+		s3_wal_get_stats(wal, &after);
+		check_true("a second batch write was submitted before flush",
+			   after.pipelined_writes > before.pipelined_writes,
+			   NULL);
+
+		rc = sync_close(wal);
+		check("close after pipelined writes", rc, 0);
+		wal = NULL;
+		if (rc == 0) {
+			struct open_wal_ctx wctx = {0};
+
+			s3_wal_open(local_dev, wal_open_cb, &wctx);
+			if (!poll_until(&wctx.done)) {
+				check("reopen after pipelined writes",
+				      -ETIMEDOUT, 0);
+			} else {
+				check("reopen after pipelined writes",
+				      wctx.status, 0);
+				wal = wctx.wal;
+			}
+		}
+		if (wal) {
+			rc = sync_replay(wal, &st);
+			check("replay after pipelined writes", rc, 0);
+			check_true("pipelined writes came back",
+				   st.writes >= PIPE_WRITES, NULL);
+			check_true("pipelined seq stayed ordered",
+				   st.out_of_order == 0, NULL);
+		}
+		for (i = 0; i < PIPE_WRITES; i++) {
+			free(payloads[i]);
 		}
 	}
 

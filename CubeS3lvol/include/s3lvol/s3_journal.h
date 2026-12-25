@@ -5,9 +5,9 @@
  *
  *   === This is a change log, not a periodic flush ===
  *
- *   The rule is explicit: *every* modification of the chunk map is appended to
- *   the journal immediately, and the journal is durable as soon as it hits the
- *   local bdev. It is not a batch that gets flushed later.
+ *   The rule is explicit: *every* modification of the chunk map is queued on
+ *   the journal immediately, and the mapping is published only after that
+ *   record is durable on the local bdev. Nearby records share one block write.
  *
  *   That means journal write latency lands directly in the user write path
  *   (chunk map changes happen after the flusher completes its PUT), so this
@@ -90,6 +90,12 @@
  *   are filled into the same block once it completes. So heavier load means
  *   bigger batches, which actually lowers write amplification.
  *
+ *   An idle journal also waits up to S3_JOURNAL_BATCH_MAX_US, or until
+ *   S3_JOURNAL_BATCH_KICK_RECORDS have queued, before rewriting the current
+ *   block. Flush and ingest completions that land close together then share
+ *   one 4 KiB write instead of each paying a round trip. A block that would
+ *   fill, and the kick after a write completes, still go out immediately.
+ *
  *   LSNs are assigned *when a record is queued*, not when the callback fires,
  *   so queue order is LSN order and replay can simply scan in physical order.
  *
@@ -107,6 +113,10 @@
 #include "spdk/uuid.h"
 
 #include "s3lvol/s3_local_dev.h"
+
+/* Idle coalesce window, and the waiting-queue depth that skips it. */
+#define S3_JOURNAL_BATCH_MAX_US        200
+#define S3_JOURNAL_BATCH_KICK_RECORDS  16
 
 /* Journal record types. *Values must never change once shipped* -- records on
  * existing disks have to stay recognizable. */

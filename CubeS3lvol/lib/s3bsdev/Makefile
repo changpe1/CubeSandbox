@@ -15,6 +15,7 @@ LIBNAME = s3bsdev
 
 SRCS = s3_bs_dev.c \
        s3_local_dev.c \
+       s3_local_qos.c \
        s3_spawner.c \
        s3_export_bs_dev.c \
        s3_chunk_map.c \

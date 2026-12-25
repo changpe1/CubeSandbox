@@ -318,7 +318,7 @@ S3_ARGS=(-e "${ENDPOINT}" -b "${BUCKET}" -r "${REGION}")
 # it needs root, credentials and the box to itself -- not CI-able as wired.
 if [ "${MODE}" = list ]; then
 	echo "offline tools:       s3_bucket_selftest isa_baseline rpc_py38_compat replay_registry"
-	echo "offline integration: spawner thread_bounce journal wal cache flush export"
+	echo "offline integration: spawner thread_bounce local_qos journal wal cache flush export"
 	echo "                     statefile local_dev checkpoint export_swap export_read"
 	echo "                     copy_xml pending_persist active_nsid jship list_xml"
 	echo "with S3:             s3_client_test s3_bs_dev_test"
@@ -406,7 +406,7 @@ run_suite ctrl_patrol ./test/tools/test_ctrl_patrol.sh
 echo ""
 
 echo "--- integration (no S3, no root)"
-for t in s3_spawner_test s3_thread_bounce_test s3_journal_test s3_wal_test \
+for t in s3_spawner_test s3_thread_bounce_test s3_local_qos_test s3_journal_test s3_wal_test \
 	 s3_cache_test s3_flush_test s3_export_test s3_statefile_test \
 	 s3_local_dev_test s3_checkpoint_test s3_export_swap_test \
 	 s3_export_read_test s3_preheat_test s3_copy_xml_test s3_pending_persist_test \

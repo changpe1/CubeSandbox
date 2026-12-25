@@ -58,6 +58,9 @@ struct spdk_bdev_module *vbdev_s3lvol_get_module(void);
  */
 int vbdev_s3lvol_bdev_register(struct spdk_lvol *lvol, const char *lvs_name);
 
+/* Bytes reserved in each bdev_io for the lvol QoS pointer. */
+int s3lvol_get_ctx_size(void);
+
 /**
  * Unregister the bdev for an lvol. Asynchronous.
  */

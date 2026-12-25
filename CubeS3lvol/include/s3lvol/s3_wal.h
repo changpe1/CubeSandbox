@@ -335,6 +335,7 @@ uint64_t s3_wal_get_next_seq(const struct s3_wal *wal);
 struct s3_wal_stats {
 	uint64_t appends;
 	uint64_t batches;
+	uint64_t pipelined_writes;
 	uint64_t bytes_written;
 	uint64_t backpressure_events;
 	uint64_t replayed_entries;

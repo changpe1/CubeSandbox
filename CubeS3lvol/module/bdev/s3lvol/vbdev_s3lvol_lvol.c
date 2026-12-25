@@ -50,16 +50,62 @@
 #include "spdk_internal/lvolstore.h"
 
 #include "vbdev_s3lvol.h"
+#include "s3lvol/s3_local_qos.h"
 
 /* ==========================================================================
  * Completion callbacks
  * ========================================================================== */
+
+static struct s3_local_qos *
+s3lvol_io_qos(struct spdk_lvol *lvol)
+{
+	struct s3lvol_lvstore *lvs;
+
+	if (!lvol) {
+		return NULL;
+	}
+	lvs = s3lvol_lvstore_of_lvol(lvol);
+	if (!lvs) {
+		return NULL;
+	}
+	return s3_bs_dev_get_qos(s3lvol_lvstore_get_bs_dev(lvs));
+}
+
+static bool
+s3lvol_io_is_fg_write(enum spdk_bdev_io_type type)
+{
+	return type == SPDK_BDEV_IO_TYPE_WRITE ||
+	       type == SPDK_BDEV_IO_TYPE_UNMAP ||
+	       type == SPDK_BDEV_IO_TYPE_WRITE_ZEROES;
+}
+
+/* Kept on the bdev_io so completion returns the same QoS object that submit
+ * counted, even if the lvstore lookup would no longer find it. */
+struct s3lvol_bdev_io {
+	struct s3_local_qos *qos;
+};
+
+static void
+s3lvol_fg_write_begin(struct spdk_bdev_io *bdev_io, struct spdk_lvol *lvol)
+{
+	struct s3lvol_bdev_io *io_ctx = (struct s3lvol_bdev_io *)bdev_io->driver_ctx;
+
+	io_ctx->qos = s3lvol_io_qos(lvol);
+	s3_local_qos_fg_write_begin(io_ctx->qos);
+}
 
 static void
 s3lvol_io_complete(void *cb_arg, int bserrno)
 {
 	struct spdk_bdev_io *bdev_io = cb_arg;
 	enum spdk_bdev_io_status status;
+
+	if (s3lvol_io_is_fg_write(bdev_io->type)) {
+		struct s3lvol_bdev_io *io_ctx =
+			(struct s3lvol_bdev_io *)bdev_io->driver_ctx;
+
+		s3_local_qos_fg_write_end(io_ctx->qos);
+	}
 
 	if (bserrno == 0) {
 		status = SPDK_BDEV_IO_STATUS_SUCCESS;
@@ -128,14 +174,17 @@ s3lvol_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
 				     bdev_io->bdev->blocklen);
 		break;
 	case SPDK_BDEV_IO_TYPE_WRITE:
+		s3lvol_fg_write_begin(bdev_io, lvol);
 		s3lvol_submit_write(ch, bdev_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_UNMAP:
+		s3lvol_fg_write_begin(bdev_io, lvol);
 		spdk_blob_io_unmap(lvol->blob, ch, bdev_io->u.bdev.offset_blocks,
 				   bdev_io->u.bdev.num_blocks,
 				   s3lvol_io_complete, bdev_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
+		s3lvol_fg_write_begin(bdev_io, lvol);
 		spdk_blob_io_write_zeroes(lvol->blob, ch,
 					  bdev_io->u.bdev.offset_blocks,
 					  bdev_io->u.bdev.num_blocks,
@@ -281,6 +330,12 @@ s3lvol_dump_info_json(void *ctx, struct spdk_json_write_ctx *w)
 	spdk_json_write_object_end(w);
 
 	return 0;
+}
+
+int
+s3lvol_get_ctx_size(void)
+{
+	return (int)sizeof(struct s3lvol_bdev_io);
 }
 
 static const struct spdk_bdev_fn_table s3lvol_fn_table = {

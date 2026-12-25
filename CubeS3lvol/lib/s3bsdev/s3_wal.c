@@ -6,10 +6,12 @@
  *   Design rationale, the disk format and the durability contract are in
  *   include/s3lvol/s3_wal.h. Things to keep in mind while reading this file:
  *
- *   1. *One batch in flight at a time.* Not throttling -- it keeps the log
- *      physically append-ordered, which is what lets recovery scan linearly
- *      instead of sorting by seq. It also means the batch buffer is only ever
- *      touched between batches, so it needs no double buffering.
+ *   1. *Two batch writes may be in flight.* The second write starts as soon as
+ *      it is assembled, even while the first write is still outstanding. Both
+ *      land at consecutive ring offsets, so recovery can still scan linearly.
+ *      A single flush then covers every write that has completed, and callers
+ *      are acknowledged in seq order. The old rule submitted the second write
+ *      only after the first flush, which left the disk idle during fdatasync.
  *   2. *A batch is durable only after write plus flush.* The two are treated as
  *      one commit unit and callers are acknowledged from the flush completion,
  *      never from the write completion. On aio the flush is fsync(); on nvme it
@@ -31,6 +33,7 @@
 #include "spdk/util.h"
 
 #include "s3lvol/s3_wal.h"
+#include "s3lvol/s3_local_qos.h"
 
 struct s3_wal_replay_range {
 	uint64_t first;
@@ -60,9 +63,12 @@ struct s3_wal_op {
 	STAILQ_ENTRY(s3_wal_op)      link;
 };
 
+STAILQ_HEAD(s3_wal_ops, s3_wal_op);
+
 struct s3_wal {
 	struct spdk_bdev_desc       *desc;
 	struct spdk_io_channel      *ch;
+	struct s3_local_qos         *qos;
 
 	/* Absolute byte offset of the WAL region on the bdev. */
 	uint64_t     region_offset;
@@ -104,16 +110,22 @@ struct s3_wal {
 	uint32_t                     super_slot;
 	uint64_t                     slot_gen;
 
-	/* Queued ops, and the ops carried by the batch currently in flight. */
-	STAILQ_HEAD(, s3_wal_op)     pending;
-	STAILQ_HEAD(, s3_wal_op)     writing;
+	/* Queued ops, the ops carried by the first unflushed batch, the ops
+	 * carried by the second unflushed batch, and the ops already assembled
+	 * into the idle buffer for the next write. */
+	struct s3_wal_ops            pending;
+	struct s3_wal_ops            writing;
+	struct s3_wal_ops            writing2;
+	struct s3_wal_ops            prepared;
 
 	uint32_t                     pending_ops;
 	uint64_t                     pending_bytes;
 	uint64_t                     pending_since_tsc;
 
-	/* 4 KiB aligned, DMA safe, allocated once (I5). */
-	void                        *batch_buf;
+	/* 4 KiB aligned, DMA safe, allocated once (I5). Two buffers so the
+	 * next batch can be assembled while the current one is in flight. */
+	void                        *batch_buf[2];
+	uint8_t                      batch_idx;
 
 	/* Length of the batch in flight, needed to advance head on completion. */
 	uint64_t                     batch_len;
@@ -124,8 +136,25 @@ struct s3_wal {
 
 	bool                         batch_in_flight;
 
-	/* Drives the batch age trigger and nothing else. */
+	/* Second batch write, submitted while the first may still be in flight. */
+	bool                         batch2_active;
+	uint8_t                      batch2_idx;
+	uint64_t                     batch2_len;
+	uint64_t                     batch2_max_seq;
+
+	uint32_t                     writes_in_flight;
+	bool                         flush_in_flight;
+	bool                         write_failed;
+
+	/* The idle buffer already holds a complete next batch. */
+	bool                         prepared_ready;
+	uint64_t                     prepared_len;
+	uint64_t                     prepared_max_seq;
+
+	/* Drives the batch age trigger. */
 	struct spdk_poller          *batch_poller;
+
+	bool                         qos_hold;
 
 	/* Scratch for super reads and writes. */
 	void                        *super_buf;
@@ -275,6 +304,7 @@ s3_wal_should_force_flush(const struct s3_wal *wal)
  * ========================================================================== */
 
 static void wal_kick(struct s3_wal *wal);
+static void wal_kick_locked(struct s3_wal *wal);
 
 static void
 wal_complete_ops(struct s3_wal_op *first, int status)
@@ -305,80 +335,177 @@ wal_fail_pending(struct s3_wal *wal, int status)
 	wal_complete_ops(first, status);
 }
 
-/* The flush completed, so the batch is durable: acknowledge its ops. */
+static void
+wal_fail_prepared(struct s3_wal *wal, int status)
+{
+	struct s3_wal_op *first = STAILQ_FIRST(&wal->prepared);
+
+	STAILQ_INIT(&wal->prepared);
+	wal->prepared_ready = false;
+	wal->prepared_len = 0;
+	wal->prepared_max_seq = 0;
+
+	wal_complete_ops(first, status);
+}
+
+static void
+wal_move_ops(struct s3_wal_ops *dst, struct s3_wal_ops *src)
+{
+	struct s3_wal_op *op;
+
+	while ((op = STAILQ_FIRST(src)) != NULL) {
+		STAILQ_REMOVE_HEAD(src, link);
+		STAILQ_INSERT_TAIL(dst, op, link);
+	}
+}
+
+static void wal_kick(struct s3_wal *wal);
+static void wal_kick_locked(struct s3_wal *wal);
+static void wal_writes_maybe_flush(struct s3_wal *wal);
+
+static void
+wal_clear_unflushed(struct s3_wal *wal)
+{
+	wal->batch_len = 0;
+	wal->batch_max_seq = 0;
+	wal->batch2_active = false;
+	wal->batch2_len = 0;
+	wal->batch2_max_seq = 0;
+	wal->batch_in_flight = false;
+	wal->write_failed = false;
+}
+
+/* The flush completed, so every write it covered is durable: acknowledge in
+ * seq order. */
 static void
 wal_flush_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
 	struct s3_wal *wal = cb_arg;
 	struct s3_wal_op *batch;
+	struct s3_wal_op *batch2;
 	int status = success ? 0 : -EIO;
 
 	spdk_bdev_free_io(bdev_io);
+	wal->flush_in_flight = false;
 
 	batch = STAILQ_FIRST(&wal->writing);
 	STAILQ_INIT(&wal->writing);
-
-	wal->batch_in_flight = false;
+	batch2 = STAILQ_FIRST(&wal->writing2);
+	STAILQ_INIT(&wal->writing2);
 
 	if (status == 0) {
 		/* head advances only now. A batch that failed leaves head where
 		 * it was so the space is reused rather than leaving a hole that
 		 * recovery would stop at. */
-		wal_record_seg_seq(wal, wal->head, wal->batch_max_seq);
-		wal->head += wal->batch_len;
-		wal->stats.batches++;
-		wal->stats.bytes_written += wal->batch_len;
+		if (wal->batch_len) {
+			wal_record_seg_seq(wal, wal->head, wal->batch_max_seq);
+			wal->head += wal->batch_len;
+			wal->stats.batches++;
+			wal->stats.bytes_written += wal->batch_len;
+		}
+		if (wal->batch2_active) {
+			wal_record_seg_seq(wal, wal->head, wal->batch2_max_seq);
+			wal->head += wal->batch2_len;
+			wal->stats.batches++;
+			wal->stats.bytes_written += wal->batch2_len;
+		}
 	} else {
 		SPDK_ERRLOG("WAL batch flush failed: %d\n", status);
 		wal->state = S3_WAL_FAILED;
 	}
 
-	wal->batch_len = 0;
-
+	wal_clear_unflushed(wal);
 	wal_update_state(wal);
 	wal_complete_ops(batch, status);
+	wal_complete_ops(batch2, status);
 
+	/* Submit any WAL work that arrived with the completions before the
+	 * scheduler is allowed to drain dest-cache fills. */
 	wal_kick(wal);
+	s3_local_qos_meta_end(wal->qos);
+}
+
+static void
+wal_writes_maybe_flush(struct s3_wal *wal)
+{
+	struct s3_wal_op *batch;
+	struct s3_wal_op *batch2;
+	int rc;
+
+	if (wal->writes_in_flight || wal->flush_in_flight) {
+		return;
+	}
+	if (!wal->batch_len && !wal->batch2_active) {
+		return;
+	}
+
+	if (wal->write_failed) {
+		batch = STAILQ_FIRST(&wal->writing);
+		STAILQ_INIT(&wal->writing);
+		batch2 = STAILQ_FIRST(&wal->writing2);
+		STAILQ_INIT(&wal->writing2);
+		wal->state = S3_WAL_FAILED;
+		wal_clear_unflushed(wal);
+		wal_complete_ops(batch, -EIO);
+		wal_complete_ops(batch2, -EIO);
+		wal_kick(wal);
+		return;
+	}
+
+	/* write + flush is one commit unit: nobody is acknowledged in between.
+	 * One flush covers every write that has already completed. */
+	wal->flush_in_flight = true;
+	s3_local_qos_meta_begin(wal->qos);
+	rc = spdk_bdev_flush(wal->desc, wal->ch, 0, 0, wal_flush_done, wal);
+	if (rc != 0) {
+		batch = STAILQ_FIRST(&wal->writing);
+		STAILQ_INIT(&wal->writing);
+		batch2 = STAILQ_FIRST(&wal->writing2);
+		STAILQ_INIT(&wal->writing2);
+		wal->flush_in_flight = false;
+		wal_clear_unflushed(wal);
+
+		SPDK_ERRLOG("Failed to submit WAL flush: %d\n", rc);
+		wal_complete_ops(batch, rc);
+		wal_complete_ops(batch2, rc);
+		wal_kick(wal);
+		s3_local_qos_meta_end(wal->qos);
+	}
 }
 
 /* The data reached the device but is not necessarily durable yet, so flush
  * before acknowledging anyone. */
 static void
-wal_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+wal_write_done_common(struct s3_wal *wal, bool success, bool second)
 {
-	struct s3_wal *wal = cb_arg;
-	struct s3_wal_op *batch;
-	int rc;
-
-	spdk_bdev_free_io(bdev_io);
+	(void)second;
+	assert(wal->writes_in_flight > 0);
+	wal->writes_in_flight--;
 
 	if (!success) {
-		batch = STAILQ_FIRST(&wal->writing);
-		STAILQ_INIT(&wal->writing);
-
-		wal->batch_in_flight = false;
-		wal->batch_len = 0;
-		wal->state = S3_WAL_FAILED;
-
+		wal->write_failed = true;
 		SPDK_ERRLOG("WAL batch write failed\n");
-		wal_complete_ops(batch, -EIO);
-		wal_kick(wal);
-		return;
 	}
 
-	/* write + flush is one commit unit: nobody is acknowledged in between. */
-	rc = spdk_bdev_flush(wal->desc, wal->ch, 0, 0, wal_flush_done, wal);
-	if (rc != 0) {
-		batch = STAILQ_FIRST(&wal->writing);
-		STAILQ_INIT(&wal->writing);
-
-		wal->batch_in_flight = false;
-		wal->batch_len = 0;
-
-		SPDK_ERRLOG("Failed to submit WAL flush: %d\n", rc);
-		wal_complete_ops(batch, rc);
+	wal_writes_maybe_flush(wal);
+	if (!wal->flush_in_flight) {
 		wal_kick(wal);
 	}
+	s3_local_qos_meta_end(wal->qos);
+}
+
+static void
+wal_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+{
+	spdk_bdev_free_io(bdev_io);
+	wal_write_done_common(cb_arg, success, false);
+}
+
+static void
+wal_write2_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+{
+	spdk_bdev_free_io(bdev_io);
+	wal_write_done_common(cb_arg, success, true);
 }
 
 /* Write an END sentinel covering the rest of the current segment.
@@ -387,14 +514,15 @@ wal_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
  * segment boundary, the remainder is closed off and the op starts the next
  * segment. Recovery treats END as "jump to the next segment". */
 static uint64_t
-wal_emit_end_sentinel(struct s3_wal *wal, uint64_t remaining)
+wal_emit_end_sentinel(struct s3_wal *wal, void *buf, uint64_t remaining,
+		      uint64_t *max_seq)
 {
-	struct s3_wal_entry_hdr *hdr = wal->batch_buf;
+	struct s3_wal_entry_hdr *hdr = buf;
 
 	assert(remaining >= sizeof(*hdr));
 	assert(remaining <= S3_WAL_BATCH_BUF_SIZE);
 
-	memset(wal->batch_buf, 0, remaining);
+	memset(buf, 0, remaining);
 
 	hdr->magic       = S3_WAL_ENTRY_MAGIC;
 	hdr->type        = S3_WAL_END;
@@ -405,13 +533,13 @@ wal_emit_end_sentinel(struct s3_wal *wal, uint64_t remaining)
 	hdr->payload_len = 0;
 	hdr->crc_hdr     = wal_hdr_crc(hdr);
 
-	wal->batch_max_seq = hdr->seq;
+	*max_seq = hdr->seq;
 
 	return remaining;
 }
 
-/* Would writing \c len bytes at head run into the region the flusher has not
- * released yet?
+/* Would writing \c len bytes at \c write_pos run into the region the flusher
+ * has not released yet?
  *
  * Backpressure (85%) normally keeps this from ever being true, but it only gates
  * *new* appends: ops already queued still have to be written. Refusing here is
@@ -419,77 +547,113 @@ wal_emit_end_sentinel(struct s3_wal *wal, uint64_t remaining)
  * writes, which is unrecoverable, whereas failing the batch merely fails I/O
  * that has not been acknowledged. */
 static bool
-wal_would_overrun(const struct s3_wal *wal, uint64_t len)
+wal_would_overrun_at(const struct s3_wal *wal, uint64_t write_pos, uint64_t len)
 {
-	return wal_used(wal) + len > wal_capacity(wal);
+	return (write_pos - wal->tail) + len > wal_capacity(wal);
 }
 
-/* Assemble as many pending ops as fit and submit one batch.
- *
- * Idempotent: returns immediately when a batch is in flight, when busy, or when
- * nothing is queued. */
+static uint64_t
+wal_next_write_pos(const struct s3_wal *wal)
+{
+	uint64_t pos = wal->head;
+
+	if (wal->batch_len) {
+		pos += wal->batch_len;
+	}
+	if (wal->batch2_active) {
+		pos += wal->batch2_len;
+	}
+	return pos;
+}
+
+static bool
+wal_pipeline_busy(const struct s3_wal *wal)
+{
+	return wal->writes_in_flight || wal->flush_in_flight ||
+	       wal->batch_len || wal->batch2_active;
+}
+
+static bool
+wal_qos_busy(const struct s3_wal *wal)
+{
+	return wal->pending_ops > 0 || wal_pipeline_busy(wal) ||
+	       wal->prepared_ready;
+}
+
 static void
-wal_kick(struct s3_wal *wal)
+wal_qos_refresh(struct s3_wal *wal)
+{
+	bool busy;
+
+	if (!wal->qos) {
+		return;
+	}
+	busy = wal_qos_busy(wal);
+	if (busy == wal->qos_hold) {
+		return;
+	}
+	wal->qos_hold = busy;
+	s3_local_qos_set_meta_hold(wal->qos, busy);
+}
+
+static bool
+wal_pending_ready(const struct s3_wal *wal)
+{
+	uint64_t age_us;
+
+	if (STAILQ_EMPTY(&wal->pending)) {
+		return false;
+	}
+	if (wal->pending_bytes >= S3_WAL_BATCH_TARGET_BYTES ||
+	    wal->pending_ops >= S3_WAL_BATCH_MAX_OPS) {
+		return true;
+	}
+	age_us = (spdk_get_ticks() - wal->pending_since_tsc) * 1000000 /
+		 spdk_get_ticks_hz();
+	return age_us >= S3_WAL_BATCH_MAX_US;
+}
+
+/* Assemble as many pending ops as fit into \c buf, moving them onto \c out.
+ *
+ * \c write_pos is the ring position this batch will occupy. Returns the padded
+ * length, 0 when there is nothing to assemble, or a negative errno. A segment
+ * close leaves \c out empty and still returns a positive length. */
+static int64_t
+wal_assemble(struct s3_wal *wal, void *buf, struct s3_wal_ops *out,
+	     uint64_t write_pos, uint64_t *max_seq)
 {
 	uint64_t seg_left;
 	uint64_t used = 0;
 	uint8_t *cursor;
 	struct s3_wal_op *op;
-	int rc;
 
-	assert(wal);
-	if (wal->batch_in_flight || wal->busy) {
-		return;
-	}
-	if (wal->state == S3_WAL_FAILED) {
-		wal_fail_pending(wal, -EIO);
-		return;
-	}
 	if (STAILQ_EMPTY(&wal->pending)) {
-		return;
+		return 0;
 	}
 
-	seg_left = wal_seg_remaining(wal, wal->head);
-
-	/* Does the first op even fit in what is left of this segment? If not,
-	 * close the segment out and let the next kick start the new one. */
+	seg_left = wal_seg_remaining(wal, write_pos);
 	op = STAILQ_FIRST(&wal->pending);
 	if (sizeof(op->hdr) + op->payload_len > seg_left) {
 		if (seg_left < sizeof(struct s3_wal_entry_hdr)) {
 			/* Not even room for a sentinel. Skip the remainder;
 			 * recovery stops on the unreadable bytes and moves on
-			 * via the segment jump. */
-			wal->head += seg_left;
-			wal_kick(wal);
-			return;
+			 * via the segment jump. Only safe when this batch is
+			 * the one about to be written: a prepared batch cannot
+			 * advance head while another write is in flight. */
+			return -EAGAIN;
 		}
-		if (wal_would_overrun(wal, seg_left)) {
+		if (wal_would_overrun_at(wal, write_pos, seg_left)) {
 			SPDK_ERRLOG("WAL is full: cannot close the segment "
 				    "(%" PRIu64 "/%" PRIu64 " bytes used); the "
 				    "flusher is not keeping up\n",
-				    wal_used(wal), wal_capacity(wal));
-			wal_fail_pending(wal, -ENOSPC);
-			return;
+				    write_pos - wal->tail, wal_capacity(wal));
+			return -ENOSPC;
 		}
-		used = wal_emit_end_sentinel(wal, seg_left);
-		wal->batch_len = used;
-		wal->batch_in_flight = true;
-
-		/* No user ops ride along, so writing stays empty and the flush
-		 * completion simply advances head. */
-		rc = spdk_bdev_write(wal->desc, wal->ch, wal->batch_buf,
-				     wal_disk_offset(wal, wal->head), used,
-				     wal_write_done, wal);
-		if (rc != 0) {
-			wal->batch_in_flight = false;
-			wal->batch_len = 0;
-			SPDK_ERRLOG("Failed to submit WAL segment close: %d\n", rc);
-		}
-		return;
+		return (int64_t)wal_emit_end_sentinel(wal, buf, seg_left, max_seq);
 	}
 
-	cursor = wal->batch_buf;
-	wal->batch_max_seq = 0;
+	cursor = buf;
+	*max_seq = 0;
 
 	while ((op = STAILQ_FIRST(&wal->pending)) != NULL) {
 		uint64_t need = sizeof(op->hdr) + op->payload_len;
@@ -525,11 +689,11 @@ wal_kick(struct s3_wal *wal)
 		cursor += need;
 		used += need;
 
-		if (op->hdr.seq > wal->batch_max_seq) {
-			wal->batch_max_seq = op->hdr.seq;
+		if (op->hdr.seq > *max_seq) {
+			*max_seq = op->hdr.seq;
 		}
 
-		STAILQ_INSERT_TAIL(&wal->writing, op, link);
+		STAILQ_INSERT_TAIL(out, op, link);
 	}
 
 	if (used == 0) {
@@ -537,15 +701,14 @@ wal_kick(struct s3_wal *wal)
 		 * batch buffer got queued. Rejected at submit time, so treat it
 		 * as a bug rather than silently stalling. */
 		SPDK_ERRLOG("WAL batch assembly made no progress; op too large\n");
-		wal_fail_pending(wal, -EINVAL);
-		return;
+		return -EINVAL;
 	}
 
 	/* Mark the final entry and recompute its header CRC. Recovery uses this
 	 * flag to tell a complete batch from a torn tail (W4). */
 	struct s3_wal_op *last = NULL, *iter;
 
-	STAILQ_FOREACH(iter, &wal->writing, link) {
+	STAILQ_FOREACH(iter, out, link) {
 		last = iter;
 	}
 	assert(last != NULL);
@@ -556,41 +719,45 @@ wal_kick(struct s3_wal *wal)
 	/* The copy already in the buffer has the old flags, so patch it
 	 * in place rather than reassembling. */
 	memcpy(cursor - (sizeof(last->hdr) + last->payload_len),
-		   &last->hdr, sizeof(last->hdr));
+	       &last->hdr, sizeof(last->hdr));
 
 	/* Pad up to a 4 KiB boundary (I4). The tail is zeroed so recovery reads
 	 * a zero magic and stops there. */
 	uint64_t padded = SPDK_ALIGN_CEIL(used, S3_WAL_BLOCK_SIZE);
 
 	if (padded > used) {
-		memset((uint8_t *)wal->batch_buf + used, 0, padded - used);
+		memset((uint8_t *)buf + used, 0, padded - used);
 	}
 	used = padded;
 
-	wal->batch_len = used;
-	wal->batch_in_flight = true;
-
-	if (wal_would_overrun(wal, used)) {
-		struct s3_wal_op *batch = STAILQ_FIRST(&wal->writing);
-
-		STAILQ_INIT(&wal->writing);
-		wal->batch_in_flight = false;
-		wal->batch_len = 0;
-
+	if (wal_would_overrun_at(wal, write_pos, used)) {
 		SPDK_ERRLOG("WAL is full: %" PRIu64 "/%" PRIu64 " bytes used, "
 			    "batch of %" PRIu64 " bytes rejected; the flusher is "
-			    "not keeping up\n", wal_used(wal), wal_capacity(wal), used);
-		wal_complete_ops(batch, -ENOSPC);
-		return;
+			    "not keeping up\n", write_pos - wal->tail,
+			    wal_capacity(wal), used);
+		return -ENOSPC;
 	}
 
-	rc = spdk_bdev_write(wal->desc, wal->ch, wal->batch_buf,
-			     wal_disk_offset(wal, wal->head), used,
+	return (int64_t)used;
+}
+
+static void
+wal_submit_assembled(struct s3_wal *wal)
+{
+	int rc;
+
+	wal->batch_in_flight = true;
+	wal->writes_in_flight++;
+	s3_local_qos_meta_begin(wal->qos);
+	rc = spdk_bdev_write(wal->desc, wal->ch, wal->batch_buf[wal->batch_idx],
+			     wal_disk_offset(wal, wal->head), wal->batch_len,
 			     wal_write_done, wal);
 	if (rc != 0) {
 		struct s3_wal_op *batch = STAILQ_FIRST(&wal->writing);
 
+		s3_local_qos_meta_end(wal->qos);
 		STAILQ_INIT(&wal->writing);
+		wal->writes_in_flight--;
 		wal->batch_in_flight = false;
 		wal->batch_len = 0;
 
@@ -599,22 +766,193 @@ wal_kick(struct s3_wal *wal)
 	}
 }
 
+static void
+wal_submit_second(struct s3_wal *wal)
+{
+	int rc;
+	uint64_t write_pos = wal->head + wal->batch_len;
+
+	wal->batch2_idx = wal->batch_idx ^ 1;
+	wal->batch2_len = wal->prepared_len;
+	wal->batch2_max_seq = wal->prepared_max_seq;
+	wal_move_ops(&wal->writing2, &wal->prepared);
+	wal->prepared_ready = false;
+	wal->prepared_len = 0;
+	wal->prepared_max_seq = 0;
+	wal->batch2_active = true;
+	wal->writes_in_flight++;
+	wal->stats.pipelined_writes++;
+
+	s3_local_qos_meta_begin(wal->qos);
+	rc = spdk_bdev_write(wal->desc, wal->ch, wal->batch_buf[wal->batch2_idx],
+			     wal_disk_offset(wal, write_pos), wal->batch2_len,
+			     wal_write2_done, wal);
+	if (rc != 0) {
+		struct s3_wal_op *batch = STAILQ_FIRST(&wal->writing2);
+
+		s3_local_qos_meta_end(wal->qos);
+		STAILQ_INIT(&wal->writing2);
+		wal->writes_in_flight--;
+		wal->batch2_active = false;
+		wal->batch2_len = 0;
+		wal->write_failed = true;
+
+		SPDK_ERRLOG("Failed to submit second WAL batch write: %d\n", rc);
+		wal_complete_ops(batch, rc);
+		wal_writes_maybe_flush(wal);
+	}
+}
+
+static void
+wal_promote_prepared(struct s3_wal *wal)
+{
+	wal->batch_idx ^= 1;
+	wal->batch_len = wal->prepared_len;
+	wal->batch_max_seq = wal->prepared_max_seq;
+	wal_move_ops(&wal->writing, &wal->prepared);
+	wal->prepared_ready = false;
+	wal->prepared_len = 0;
+	wal->prepared_max_seq = 0;
+}
+
+static int64_t
+wal_try_assemble_prepared(struct s3_wal *wal)
+{
+	int64_t assembled;
+	uint8_t idle;
+
+	if (wal->prepared_ready || !wal_pending_ready(wal)) {
+		return 0;
+	}
+	idle = wal->batch_idx ^ 1;
+	assembled = wal_assemble(wal, wal->batch_buf[idle], &wal->prepared,
+				 wal_next_write_pos(wal),
+				 &wal->prepared_max_seq);
+	if (assembled == -EAGAIN) {
+		/* Segment remainder too small for a sentinel. Leave the
+		 * ops queued until the in-flight batch advances head. */
+		return 0;
+	}
+	if (assembled < 0) {
+		struct s3_wal_op *batch = STAILQ_FIRST(&wal->prepared);
+
+		STAILQ_INIT(&wal->prepared);
+		wal_complete_ops(batch, (int)assembled);
+		if (assembled == -EINVAL ||
+		    (assembled == -ENOSPC && batch == NULL)) {
+			wal_fail_pending(wal, (int)assembled);
+		}
+		return assembled;
+	}
+	if (assembled > 0) {
+		wal->prepared_len = (uint64_t)assembled;
+		wal->prepared_ready = true;
+	}
+	return assembled;
+}
+
+/* Assemble as many pending ops as fit and submit up to two batch writes.
+ *
+ * The second write may start while the first is still in flight. Both stay
+ * unacknowledged until one flush covers them. */
+static void
+wal_kick_locked(struct s3_wal *wal)
+{
+	int64_t assembled;
+
+	assert(wal);
+	if (wal->busy) {
+		return;
+	}
+	if (wal->state == S3_WAL_FAILED) {
+		wal_fail_pending(wal, -EIO);
+		wal_fail_prepared(wal, -EIO);
+		return;
+	}
+	if (wal->flush_in_flight) {
+		return;
+	}
+
+	if (wal->batch_len || wal->writes_in_flight) {
+		if (!wal->batch2_active && wal->writes_in_flight < 2) {
+			if (wal_try_assemble_prepared(wal) < 0) {
+				return;
+			}
+			if (wal->prepared_ready) {
+				wal_submit_second(wal);
+			}
+		}
+		return;
+	}
+
+	if (wal->prepared_ready) {
+		wal_promote_prepared(wal);
+		wal_submit_assembled(wal);
+		return;
+	}
+	if (STAILQ_EMPTY(&wal->pending)) {
+		return;
+	}
+
+	assembled = wal_assemble(wal, wal->batch_buf[wal->batch_idx], &wal->writing,
+				 wal->head, &wal->batch_max_seq);
+	if (assembled == -EAGAIN) {
+		uint64_t seg_left = wal_seg_remaining(wal, wal->head);
+
+		wal->head += seg_left;
+		wal_kick_locked(wal);
+		return;
+	}
+	if (assembled < 0) {
+		struct s3_wal_op *batch = STAILQ_FIRST(&wal->writing);
+
+		STAILQ_INIT(&wal->writing);
+		wal_complete_ops(batch, (int)assembled);
+		if (assembled == -EINVAL ||
+		    (assembled == -ENOSPC && batch == NULL)) {
+			wal_fail_pending(wal, (int)assembled);
+		}
+		return;
+	}
+	if (assembled == 0) {
+		return;
+	}
+
+	wal->batch_len = (uint64_t)assembled;
+	wal_submit_assembled(wal);
+	wal_kick_locked(wal);
+}
+
+static void
+wal_kick(struct s3_wal *wal)
+{
+	wal_kick_locked(wal);
+	wal_qos_refresh(wal);
+}
+
 /* Fires the age trigger. Registered once; it does nothing unless ops have been
  * waiting longer than the target. */
 static int
 wal_batch_poller(void *arg)
 {
 	struct s3_wal *wal = arg;
-	uint64_t age_us;
 
-	if (wal->batch_in_flight || wal->busy || STAILQ_EMPTY(&wal->pending)) {
+	if (wal->busy) {
 		return SPDK_POLLER_IDLE;
 	}
-
-	age_us = (spdk_get_ticks() - wal->pending_since_tsc) * 1000000 /
-		 spdk_get_ticks_hz();
-
-	if (age_us < S3_WAL_BATCH_MAX_US) {
+	if (wal_pipeline_busy(wal)) {
+		if (!wal->batch2_active && !wal->flush_in_flight &&
+		    wal_pending_ready(wal)) {
+			wal_kick(wal);
+			return SPDK_POLLER_BUSY;
+		}
+		return SPDK_POLLER_IDLE;
+	}
+	if (wal->prepared_ready) {
+		wal_kick(wal);
+		return SPDK_POLLER_BUSY;
+	}
+	if (STAILQ_EMPTY(&wal->pending) || !wal_pending_ready(wal)) {
 		return SPDK_POLLER_IDLE;
 	}
 
@@ -704,6 +1042,7 @@ wal_submit(struct s3_wal *wal, enum s3_wal_entry_type type, uint64_t lba,
 	wal->pending_ops++;
 	wal->pending_bytes += payload_len;
 	wal->stats.appends++;
+	wal_qos_refresh(wal);
 
 	if (wal->pending_bytes >= S3_WAL_BATCH_TARGET_BYTES ||
 	    wal->pending_ops >= S3_WAL_BATCH_MAX_OPS) {
@@ -784,6 +1123,7 @@ wal_fill_super(const struct s3_wal *wal, struct s3_wal_super *sb, uint64_t ckpt_
 }
 
 struct wal_super_ctx {
+	struct s3_wal *wal;
 	s3_wal_cb      cb_fn;
 	void          *cb_arg;
 };
@@ -796,6 +1136,7 @@ wal_super_written(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	void *user_arg = ctx->cb_arg;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(ctx->wal->qos);
 	free(ctx);
 
 	if (!success) {
@@ -830,6 +1171,7 @@ s3_wal_sync_super(struct s3_wal *wal, uint64_t ckpt_seq, s3_wal_cb cb_fn,
 		}
 		return;
 	}
+	ctx->wal    = wal;
 	ctx->cb_fn  = cb_fn;
 	ctx->cb_arg = cb_arg;
 
@@ -845,9 +1187,11 @@ s3_wal_sync_super(struct s3_wal *wal, uint64_t ckpt_seq, s3_wal_cb cb_fn,
 	memset(wal->super_buf, 0, S3_WAL_SUPER_SLOT_SIZE);
 	memcpy(wal->super_buf, &sb, sizeof(sb));
 
+	s3_local_qos_meta_begin(wal->qos);
 	rc = spdk_bdev_write(wal->desc, wal->ch, wal->super_buf, off,
 			     S3_WAL_SUPER_SLOT_SIZE, wal_super_written, ctx);
 	if (rc != 0) {
+		s3_local_qos_meta_end(wal->qos);
 		SPDK_ERRLOG("Failed to submit WAL super write: %d\n", rc);
 		free(ctx);
 		if (cb_fn) {
@@ -928,6 +1272,7 @@ wal_alloc(struct s3_local_dev *local_dev, struct s3_wal **out)
 
 	wal->desc           = s3_local_dev_get_desc(local_dev, S3_REGION_WAL);
 	wal->ch             = s3_local_dev_get_channel(local_dev, S3_REGION_WAL);
+	wal->qos            = s3_local_dev_get_qos(local_dev);
 	wal->region_offset  = region->offset;
 	wal->region_size    = region->size;
 	wal->ring_offset    = region->offset + S3_WAL_SUPER_SIZE;
@@ -936,12 +1281,18 @@ wal_alloc(struct s3_local_dev *local_dev, struct s3_wal **out)
 
 	STAILQ_INIT(&wal->pending);
 	STAILQ_INIT(&wal->writing);
+	STAILQ_INIT(&wal->writing2);
+	STAILQ_INIT(&wal->prepared);
 
 	/* I5: DMA safe and 4 KiB aligned. Plain malloc would not satisfy
 	 * O_DIRECT on every kernel path, nor NVMe PRP construction. */
-	wal->batch_buf = spdk_dma_zmalloc(S3_WAL_BATCH_BUF_SIZE, S3_WAL_BLOCK_SIZE,
-					  NULL);
-	if (!wal->batch_buf) {
+	wal->batch_buf[0] = spdk_dma_zmalloc(S3_WAL_BATCH_BUF_SIZE, S3_WAL_BLOCK_SIZE,
+					     NULL);
+	wal->batch_buf[1] = spdk_dma_zmalloc(S3_WAL_BATCH_BUF_SIZE, S3_WAL_BLOCK_SIZE,
+					     NULL);
+	if (!wal->batch_buf[0] || !wal->batch_buf[1]) {
+		spdk_dma_free(wal->batch_buf[0]);
+		spdk_dma_free(wal->batch_buf[1]);
 		free(wal);
 		return -ENOMEM;
 	}
@@ -949,7 +1300,8 @@ wal_alloc(struct s3_local_dev *local_dev, struct s3_wal **out)
 	wal->super_buf = spdk_dma_zmalloc(S3_WAL_SUPER_SLOT_SIZE, S3_WAL_BLOCK_SIZE,
 					  NULL);
 	if (!wal->super_buf) {
-		spdk_dma_free(wal->batch_buf);
+		spdk_dma_free(wal->batch_buf[0]);
+		spdk_dma_free(wal->batch_buf[1]);
 		free(wal);
 		return -ENOMEM;
 	}
@@ -967,9 +1319,12 @@ wal_free(struct s3_wal *wal)
 	if (wal->batch_poller) {
 		spdk_poller_unregister(&wal->batch_poller);
 	}
-	if (wal->batch_buf) {
-		spdk_dma_free(wal->batch_buf);
+	if (wal->qos_hold) {
+		wal->qos_hold = false;
+		s3_local_qos_set_meta_hold(wal->qos, false);
 	}
+	spdk_dma_free(wal->batch_buf[0]);
+	spdk_dma_free(wal->batch_buf[1]);
 	if (wal->super_buf) {
 		spdk_dma_free(wal->super_buf);
 	}
@@ -1023,6 +1378,7 @@ wal_create_head_cleared(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg
 	struct s3_wal *wal = ctx->wal;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(wal->qos);
 
 	if (!success) {
 		SPDK_ERRLOG("Failed to clear the WAL head\n");
@@ -1056,9 +1412,11 @@ wal_create_super_written(void *cb_arg, int status)
 	 * entry from this same epoch is present. */
 	memset(wal->super_buf, 0, S3_WAL_BLOCK_SIZE);
 
+	s3_local_qos_meta_begin(wal->qos);
 	rc = spdk_bdev_write(wal->desc, wal->ch, wal->super_buf, wal->ring_offset,
 			     S3_WAL_BLOCK_SIZE, wal_create_head_cleared, ctx);
 	if (rc != 0) {
+		s3_local_qos_meta_end(wal->qos);
 		SPDK_ERRLOG("Failed to submit WAL head clear: %d\n", rc);
 		wal_open_finish(ctx, rc);
 	}
@@ -1127,6 +1485,7 @@ wal_open_super_read(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	int best_idx = -1;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(wal->qos);
 
 	if (!success) {
 		SPDK_ERRLOG("Failed to read the WAL super block\n");
@@ -1239,9 +1598,11 @@ s3_wal_open(struct s3_local_dev *local_dev, s3_wal_open_cb cb_fn, void *cb_arg)
 		return;
 	}
 
+	s3_local_qos_meta_begin(wal->qos);
 	rc = spdk_bdev_read(wal->desc, wal->ch, ctx->buf, wal->region_offset,
 			    S3_WAL_SUPER_SIZE, wal_open_super_read, ctx);
 	if (rc != 0) {
+		s3_local_qos_meta_end(wal->qos);
 		SPDK_ERRLOG("Failed to submit WAL super read: %d\n", rc);
 		wal_open_finish(ctx, rc);
 	}
@@ -1288,11 +1649,21 @@ s3_wal_close(struct s3_wal *wal, s3_wal_cb cb_fn, void *cb_arg)
 	/* Releasing with work outstanding means a bdev completion would touch
 	 * freed memory. Same reasoning as s3_journal_destroy(). */
 	assert(!wal->batch_in_flight);
+	assert(!wal->prepared_ready);
+	assert(!wal->batch2_active);
+	assert(wal->writes_in_flight == 0);
+	assert(!wal->flush_in_flight);
 	assert(STAILQ_EMPTY(&wal->pending));
 	assert(STAILQ_EMPTY(&wal->writing));
+	assert(STAILQ_EMPTY(&wal->writing2));
+	assert(STAILQ_EMPTY(&wal->prepared));
 
-	if (wal->batch_in_flight || !STAILQ_EMPTY(&wal->pending) ||
-	    !STAILQ_EMPTY(&wal->writing)) {
+	if (wal->batch_in_flight || wal->prepared_ready || wal->batch2_active ||
+	    wal->writes_in_flight || wal->flush_in_flight ||
+	    !STAILQ_EMPTY(&wal->pending) ||
+	    !STAILQ_EMPTY(&wal->writing) ||
+	    !STAILQ_EMPTY(&wal->writing2) ||
+	    !STAILQ_EMPTY(&wal->prepared)) {
 		SPDK_ERRLOG("s3_wal_close() called with work still outstanding; "
 			    "leaking the WAL to avoid use-after-free\n");
 		if (cb_fn) {
@@ -1619,6 +1990,7 @@ wal_replay_segment_read(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg
 	uint64_t seg_start;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(wal->qos);
 
 	if (!success) {
 		SPDK_ERRLOG("Failed to read a WAL segment during replay\n");
@@ -1836,10 +2208,12 @@ wal_replay_read_segment(struct wal_replay_ctx *rctx)
 	seg_start = rctx->scan_pos - (rctx->scan_pos % wal->seg_size);
 	rctx->scanned_bytes += wal->seg_size;
 
+	s3_local_qos_meta_begin(wal->qos);
 	rc = spdk_bdev_read(wal->desc, wal->ch, rctx->buf,
 			    wal_disk_offset(wal, seg_start), wal->seg_size,
 			    wal_replay_segment_read, rctx);
 	if (rc != 0) {
+		s3_local_qos_meta_end(wal->qos);
 		SPDK_ERRLOG("Failed to submit a WAL segment read: %d\n", rc);
 		wal_replay_done(rctx, rc);
 	}

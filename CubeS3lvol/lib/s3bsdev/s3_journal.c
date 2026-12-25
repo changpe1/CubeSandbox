@@ -34,6 +34,7 @@
 #include "spdk/util.h"
 
 #include "s3lvol/s3_journal.h"
+#include "s3lvol/s3_local_qos.h"
 
 #define S3_JOURNAL_BLOCK_SIZE 4096
 
@@ -52,6 +53,7 @@ struct journal_append_req {
 struct s3_journal {
 	struct spdk_bdev_desc   *desc;
 	struct spdk_io_channel  *ch;
+	struct s3_local_qos     *qos;
 
 	uint64_t                 region_offset;
 	uint64_t                 region_size;
@@ -81,6 +83,11 @@ struct s3_journal {
 	/* Requests not yet assigned a slot: they arrived while a write was in
 	 * flight, or the previous block had no room left. */
 	TAILQ_HEAD(, journal_append_req) waiting;
+	uint32_t                 waiting_count;
+	uint64_t                 waiting_since_tsc;
+
+	/* Fires the idle coalesce window. */
+	struct spdk_poller      *batch_poller;
 
 	/* LSN already covered by a checkpoint. The basis for truncation, and
 	 * also what makes wrapping around safe. */
@@ -215,6 +222,7 @@ journal_fail_waiting(struct s3_journal *j, int status)
 	struct journal_append_req *batch = TAILQ_FIRST(&j->waiting);
 
 	TAILQ_INIT(&j->waiting);
+	j->waiting_count = 0;
 	journal_notify_batch(j, batch, status);
 	journal_complete_batch(batch, status);
 }
@@ -261,8 +269,54 @@ journal_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	journal_complete_batch(batch, status);
 
 	/* A callback may have appended more, which then batches into the next
-	 * round -- hence kick() comes after complete_batch(). */
+	 * round -- hence kick() comes after complete_batch(). Records that
+	 * queued during this write already waited, so they go out now.
+	 * Submit that next journal write before releasing the QoS meta slot,
+	 * otherwise a dest-cache fill can drain into the gap. */
 	journal_kick(j);
+	s3_local_qos_meta_end(j->qos);
+}
+
+static uint32_t
+journal_waiting_count(const struct s3_journal *j)
+{
+	return j->waiting_count;
+}
+
+static bool
+journal_should_kick_now(const struct s3_journal *j)
+{
+	uint32_t waiting = journal_waiting_count(j);
+
+	if (waiting == 0) {
+		return false;
+	}
+	if (waiting >= S3_JOURNAL_BATCH_KICK_RECORDS) {
+		return true;
+	}
+	/* Filling the rest of this block, or forcing a rollover, should not
+	 * wait out the coalesce window. */
+	return j->cur_count + waiting >= S3_JOURNAL_RECORDS_PER_BLOCK;
+}
+
+static int
+journal_batch_poller(void *arg)
+{
+	struct s3_journal *j = arg;
+	uint64_t age_us;
+
+	if (j->write_in_flight || j->busy || TAILQ_EMPTY(&j->waiting)) {
+		return SPDK_POLLER_IDLE;
+	}
+
+	age_us = (spdk_get_ticks() - j->waiting_since_tsc) * 1000000 /
+		 spdk_get_ticks_hz();
+	if (age_us < S3_JOURNAL_BATCH_MAX_US) {
+		return SPDK_POLLER_IDLE;
+	}
+
+	journal_kick(j);
+	return SPDK_POLLER_BUSY;
 }
 
 /* Fill as many waiting requests as fit into the current block, then issue one
@@ -341,6 +395,8 @@ journal_kick(struct s3_journal *j)
 
 		TAILQ_REMOVE(&j->waiting, req, link);
 		TAILQ_INSERT_TAIL(&j->writing, req, link);
+		assert(j->waiting_count > 0);
+		j->waiting_count--;
 	}
 
 	block_off = j->region_offset + j->cur_block * S3_JOURNAL_BLOCK_SIZE;
@@ -349,9 +405,11 @@ journal_kick(struct s3_journal *j)
 	 * (including records in it that are already durable), so there is no
 	 * need to read it back first -- no read-modify-write. */
 	j->write_in_flight = true;
+	s3_local_qos_meta_begin(j->qos);
 	rc = spdk_bdev_write(j->desc, j->ch, j->block_buf, block_off,
 			     S3_JOURNAL_BLOCK_SIZE, journal_write_done, j);
 	if (rc != 0) {
+		s3_local_qos_meta_end(j->qos);
 		struct journal_append_req *batch;
 
 		j->write_in_flight = false;
@@ -420,9 +478,15 @@ journal_append(struct s3_journal *j, const struct s3_journal_record *rec_in,
 		*out_lsn = req->rec.lsn;
 	}
 
+	if (TAILQ_EMPTY(&j->waiting)) {
+		j->waiting_since_tsc = spdk_get_ticks();
+	}
 	TAILQ_INSERT_TAIL(&j->waiting, req, link);
+	j->waiting_count++;
 
-	journal_kick(j);
+	if (!j->write_in_flight && journal_should_kick_now(j)) {
+		journal_kick(j);
+	}
 }
 
 void
@@ -497,6 +561,7 @@ journal_alloc(struct s3_local_dev *local_dev, struct s3_journal **out)
 
 	j->desc          = s3_local_dev_get_desc(local_dev, S3_REGION_JOURNAL);
 	j->ch            = s3_local_dev_get_channel(local_dev, S3_REGION_JOURNAL);
+	j->qos           = s3_local_dev_get_qos(local_dev);
 	j->region_offset = region->offset;
 	j->region_size   = region->size;
 
@@ -517,6 +582,15 @@ journal_alloc(struct s3_local_dev *local_dev, struct s3_journal **out)
 		return -ENOMEM;
 	}
 
+	j->batch_poller = SPDK_POLLER_REGISTER(journal_batch_poller, j,
+					       S3_JOURNAL_BATCH_MAX_US / 4);
+	if (!j->batch_poller) {
+		spdk_dma_free(j->block_buf);
+		free(j->block_max_lsn);
+		free(j);
+		return -ENOMEM;
+	}
+
 	*out = j;
 	return 0;
 }
@@ -526,6 +600,9 @@ journal_free(struct s3_journal *j)
 {
 	if (!j) {
 		return;
+	}
+	if (j->batch_poller) {
+		spdk_poller_unregister(&j->batch_poller);
 	}
 	spdk_dma_free(j->block_buf);
 	free(j->block_max_lsn);
@@ -547,6 +624,7 @@ journal_create_cleared(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	void *user_arg = ctx->cb_arg;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(j->qos);
 	free(ctx);
 
 	if (!success) {
@@ -621,9 +699,11 @@ s3_journal_create(struct s3_local_dev *local_dev, s3_journal_create_cb cb_fn,
 	 * of MiB, written once per format. */
 	j->busy = true;
 
+	s3_local_qos_meta_begin(j->qos);
 	rc = spdk_bdev_write_zeroes(j->desc, j->ch, j->region_offset,
 				    j->region_size, journal_create_cleared, ctx);
 	if (rc != 0) {
+		s3_local_qos_meta_end(j->qos);
 		SPDK_ERRLOG("Failed to submit journal initialization: %d\n", rc);
 		free(ctx);
 		journal_free(j);
@@ -815,6 +895,7 @@ journal_replay_tail_loaded(struct spdk_bdev_io *bdev_io, bool success,
 	int status = rctx->status;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(rctx->journal->qos);
 
 	if (!success) {
 		/* Without the tail block in memory, appending is unsafe: the next
@@ -854,12 +935,14 @@ journal_replay_finish(struct journal_replay_ctx *rctx, int status)
 	    rctx->tail_count < S3_JOURNAL_RECORDS_PER_BLOCK) {
 		off = j->region_offset + j->cur_block * S3_JOURNAL_BLOCK_SIZE;
 
+		s3_local_qos_meta_begin(j->qos);
 		rc = spdk_bdev_read(j->desc, j->ch, j->block_buf, off,
 				    S3_JOURNAL_BLOCK_SIZE,
 				    journal_replay_tail_loaded, rctx);
 		if (rc == 0) {
 			return;
 		}
+		s3_local_qos_meta_end(j->qos);
 		SPDK_ERRLOG("Failed to submit read of current journal block: %d\n",
 			    rc);
 		if (rctx->status == 0) {
@@ -890,6 +973,7 @@ journal_replay_block_read(struct spdk_bdev_io *bdev_io, bool success,
 	uint64_t blk_max_lsn = 0;
 
 	spdk_bdev_free_io(bdev_io);
+	s3_local_qos_meta_end(j->qos);
 
 	if (!success) {
 		SPDK_ERRLOG("Failed to read journal block %" PRIu64 "\n",
@@ -983,10 +1067,12 @@ journal_replay_read_next(struct journal_replay_ctx *rctx)
 
 	off = j->region_offset + rctx->blk * S3_JOURNAL_BLOCK_SIZE;
 
+	s3_local_qos_meta_begin(j->qos);
 	rc = spdk_bdev_read(j->desc, j->ch, rctx->buf, off,
 			    S3_JOURNAL_BLOCK_SIZE,
 			    journal_replay_block_read, rctx);
 	if (rc != 0) {
+		s3_local_qos_meta_end(j->qos);
 		SPDK_ERRLOG("Failed to submit journal block %" PRIu64
 			    " read: %d\n", rctx->blk, rc);
 		journal_replay_finish(rctx, rc);

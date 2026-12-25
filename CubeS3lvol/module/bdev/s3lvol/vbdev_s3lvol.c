@@ -215,6 +215,7 @@ static struct spdk_bdev_module s3lvol_if = {
 	.name            = "s3lvol",
 	.module_init     = vbdev_s3lvol_init,
 	.module_fini     = vbdev_s3lvol_fini,
+	.get_ctx_size    = s3lvol_get_ctx_size,
 };
 
 SPDK_BDEV_MODULE_REGISTER(s3lvol, &s3lvol_if)
